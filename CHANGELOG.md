@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 · 2026-12-03
+
+- Restore edge previews on Paseo 0.18 when the collapsed left sidebar has no resize handle. Keep the Explorer titlebar toggle clickable and its neighboring header actions in place.
+- Start the sidebar item cascade before the preview slides into view so rows fade in without flashing.
+- Keep indexing after supplementary Unicode characters, such as `𐐀[0]`, visible in streaming Markdown.
+
 ## 0.5.1 · 2026-11-25
 
 - Let the Explorer sidebar close again on Paseo 0.17. The close animation left the sidebar forced visible, so it stayed open after its button or shortcut was used.

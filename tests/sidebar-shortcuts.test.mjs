@@ -20,12 +20,12 @@ class Element {
   nextElementSibling = null;
   hidden = false;
   attributes = new Map();
-  values = new Map();
+  declarations = new Map();
   style = {
-    getPropertyValue: key => this.values.get(key) ?? "",
-    getPropertyPriority: () => "",
-    setProperty: (key, value) => this.values.set(key, value),
-    removeProperty: key => this.values.delete(key),
+    getPropertyValue: key => this.declarations.get(key)?.value ?? "",
+    getPropertyPriority: key => this.declarations.get(key)?.priority ?? "",
+    setProperty: (key, value, priority = "") => this.declarations.set(key, { value, priority }),
+    removeProperty: key => this.declarations.delete(key),
   };
   getAttribute(key) { return this.attributes.get(key) ?? null; }
   setAttribute(key, value) { this.attributes.set(key, value); }
@@ -70,7 +70,7 @@ class Element {
   cloneNode(deep) {
     const copy = new Element();
     copy.attributes = new Map(this.attributes);
-    copy.values = new Map(this.values);
+    copy.declarations = new Map(this.declarations);
     if (deep) for (const child of this.children) copy.appendChild(child.cloneNode(true));
     return copy;
   }
@@ -195,6 +195,8 @@ key("keydown", "e");
 width = await applyCommit();
 assert.equal(width[0]?.element, right, "right close animates the real retained dock");
 assert.equal(width[0]?.keyframes.at(-1).width, "0px");
+assert.equal(right.style.getPropertyValue("display"), "", "right close releases its temporary display override");
+assert.equal(right.getBoundingClientRect().width, 0, "the host hides the dock again after the exit");
 key("keyup", "Meta");
 
 expireCapture();

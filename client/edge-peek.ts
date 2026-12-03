@@ -1,4 +1,4 @@
-/* Paseo 0.11.2 desktop DOM adapter. Open real host panels via their controls;
+/* Desktop DOM adapter. Open real host panels via their controls;
  * take them out of flex layout before opening, then restore the closed state.
  * No cloned interactive UI, React internals, reparenting or cancelled input. */
 interface Style { getPropertyValue(key: string): string; getPropertyPriority(key: string): string; setProperty(key: string, value: string, priority?: string): void; removeProperty(key: string): void }
@@ -35,8 +35,13 @@ const MARKER = 'data-native-polish-peek';
 const OWNER = 'data-native-polish-peek-owner';
 const PHASE = 'data-native-polish-peek-phase';
 const TRIGGER = 'data-native-polish-peek-trigger';
+const TITLEBAR_SLOT = 'data-native-polish-peek-titlebar-slot';
 const LEFT_TOGGLE = '[data-testid="menu-button"][aria-expanded]';
 const RIGHT_TOGGLE = '[data-testid="workspace-explorer-toggle"][aria-expanded]';
+const WIDE = '[data-testid="wide-shell"]';
+const COMPACT = '[data-testid="compact-shell"]';
+const LEFT_HOST = '[id^="agent-list-gesture-host-"]';
+const LEFT_HANDLE = '[data-testid="left-sidebar-resize-handle"]';
 const RIGHT_HANDLE = '[data-testid="workspace-explorer-sidebar-resize-handle"]';
 const RIGHT_HOST = '[id^="file-explorer-gesture-host-"]';
 const FLOATING = '[data-menu-surface="true"], [role="dialog"]';
@@ -67,15 +72,20 @@ export function installEdgePeek(options: {
   let restoreFrame = 0, settleFrame = 0;
   let settling = false;
   let conceal: (() => void) | null = null;
+  let titlebarSlot: Element | null = null;
   let header: { side: Side; anchor: Element; edge: number; candidates: { el: Element; padding: number }[]; release: (() => void) | null } | null = null;
   let current: { side: Side; toggle: Element; root: Element | null; closing: boolean; restoring: boolean; activated: boolean } | null = null;
   const css = document.createElement('style');
+  // Paseo 0.18+ keeps the collapsed left host as a full-window overlay.
+  // Take it out of flex layout only once the desktop dock handle mounts.
+  const leftOwner = `[${OWNER}="left"]:has(${LEFT_HANDLE})`;
   // The host/sibling selectors apply during React's first mounting commit, before
   // ResizeObserver/onLayout or our MutationObserver can see the new dock.
-  const right = `body[${MARKER}="right"] ${RIGHT_HOST}, body[${MARKER}="right"] ${RIGHT_HANDLE} + div`;
-  const rightOpening = `body[${MARKER}="right"][${PHASE}="opening"] [${OWNER}], body[${MARKER}="right"][${PHASE}="opening"] ${RIGHT_HOST}, body[${MARKER}="right"][${PHASE}="opening"] ${RIGHT_HANDLE} + div`;
-  const rightClosing = `body[${MARKER}="right"][${PHASE}="closing"] [${OWNER}], body[${MARKER}="right"][${PHASE}="closing"] ${RIGHT_HOST}, body[${MARKER}="right"][${PHASE}="closing"] ${RIGHT_HANDLE} + div`;
-  const owners = `body[${MARKER}] [${OWNER}], ${right}`;
+  const rightOwner = `:is([${OWNER}="right"], ${RIGHT_HOST}, ${RIGHT_HANDLE} + div)`;
+  const ownerSelector = (side: Side, phase?: string) =>
+    `body[${MARKER}="${side}"]${phase ? `[${PHASE}="${phase}"]` : ''} ${side === 'left' ? leftOwner : rightOwner}`;
+  const left = ownerSelector('left'), right = ownerSelector('right');
+  const owners = `${left}, ${right}`;
   css.textContent = `
     [${TRIGGER}] {
       position: fixed; top: 44px; bottom: 8px; width: var(--native-polish-peek-edge, 7px);
@@ -90,14 +100,16 @@ export function installEdgePeek(options: {
       margin: 0 !important; flex: none !important; z-index: 80 !important;
       box-shadow: 0 0 16px rgb(0 0 0 / 0.14);
     }
-    body[${MARKER}="left"] [${OWNER}] { left: 0 !important; right: auto !important; }
-    body[${MARKER}="right"] [${OWNER}], ${right} { right: 0 !important; left: auto !important; }
+    ${left} { left: 0 !important; right: auto !important; }
+    ${right} { right: 0 !important; left: auto !important; }
+    body[${MARKER}="right"] [${TITLEBAR_SLOT}] { z-index: 81 !important; }
     body[${MARKER}="right"] ${RIGHT_HANDLE} { display: none !important; }
-    body[${MARKER}] [${OWNER}] [data-testid="left-sidebar-resize-handle"] { pointer-events: none !important; }
-    body[${MARKER}="left"][${PHASE}="opening"] [${OWNER}] { animation: native-polish-peek-left-in var(--native-polish-peek-time) cubic-bezier(.22,1,.36,1) both; }
-    ${rightOpening} { animation: native-polish-peek-right-in var(--native-polish-peek-time) cubic-bezier(.22,1,.36,1) both; }
-    body[${MARKER}="left"][${PHASE}="closing"] [${OWNER}] { animation: native-polish-peek-left-out var(--native-polish-peek-time) cubic-bezier(.4,0,.8,.2) both; pointer-events: none !important; }
-    ${rightClosing} { animation: native-polish-peek-right-out var(--native-polish-peek-time) cubic-bezier(.4,0,.8,.2) both; pointer-events: none !important; }
+    ${left} ${LEFT_HANDLE} { pointer-events: none !important; }
+    ${ownerSelector('left', 'preparing')}, ${ownerSelector('right', 'preparing')} { opacity: 0; visibility: hidden; }
+    ${ownerSelector('left', 'opening')} { animation: native-polish-peek-left-in var(--native-polish-peek-time) cubic-bezier(.22,1,.36,1) both; }
+    ${ownerSelector('right', 'opening')} { animation: native-polish-peek-right-in var(--native-polish-peek-time) cubic-bezier(.22,1,.36,1) both; }
+    ${ownerSelector('left', 'closing')} { animation: native-polish-peek-left-out var(--native-polish-peek-time) cubic-bezier(.4,0,.8,.2) both; pointer-events: none !important; }
+    ${ownerSelector('right', 'closing')} { animation: native-polish-peek-right-out var(--native-polish-peek-time) cubic-bezier(.4,0,.8,.2) both; pointer-events: none !important; }
     @keyframes native-polish-peek-left-in { from { transform: translateX(calc(-100% - 16px)); } to { transform: translateX(0); } }
     @keyframes native-polish-peek-right-in { from { transform: translateX(calc(100% + 16px)); } to { transform: translateX(0); } }
     @keyframes native-polish-peek-left-out { from { transform: translateX(0); } to { transform: translateX(calc(-100% - 16px)); } }
@@ -121,6 +133,11 @@ export function installEdgePeek(options: {
   const available = () => !disposed && options.enabled() && fine.matches && !document.hidden && document.hasFocus();
   const toggleFor = (side: Side) => Array.from(document.querySelectorAll(side === 'left' ? LEFT_TOGGLE : RIGHT_TOGGLE))
     .find(el => visible(el) && typeof el.click === 'function') ?? null;
+  const desktop = (toggle: Element) => !toggle.closest(COMPACT) && Boolean(
+    toggle.closest(WIDE)?.querySelector(LEFT_HOST) ?? document.body.querySelector(LEFT_HANDLE),
+  );
+  const dockVisible = (side: Side, root: Element | null) =>
+    Boolean(root && (side === 'right' || root.querySelector(LEFT_HANDLE)) && visible(root));
   const rightDock = () => {
     const panel = options.panels().get('explorer')
       ?? Array.from(document.querySelectorAll(RIGHT_HOST)).find(visible)
@@ -133,11 +150,11 @@ export function installEdgePeek(options: {
     // Keep hover delivery possible when the focused frame changes. Opening
     // still checks document.hasFocus(), and never focuses a background window.
     const ready = !disposed && options.enabled() && fine.matches && !document.hidden && !current && !settling &&
-      document.body.getAttribute(MARKER) === null &&
-      Boolean(document.body.querySelector('[data-testid="left-sidebar-resize-handle"]')) && !floating();
+      document.body.getAttribute(MARKER) === null && !floating();
     for (const { side, element } of triggers) {
       element.style.setProperty('--native-polish-peek-edge', `${options.width()}px`);
-      const active = ready && toggleFor(side)?.getAttribute('aria-expanded') === 'false';
+      const toggle = ready ? toggleFor(side) : null;
+      const active = toggle?.getAttribute('aria-expanded') === 'false' && desktop(toggle);
       if (active) element.setAttribute('data-native-polish-peek-ready', '');
       else element.removeAttribute('data-native-polish-peek-ready');
     }
@@ -154,7 +171,6 @@ export function installEdgePeek(options: {
     internalClick = true;
     try { toggle.click?.(); } finally { internalClick = false; }
   }
-  function stopReveal() { conceal?.(); conceal = null; }
   // Opening a sidebar changes the main header around it: the left sidebar
   // takes the top-left window corner, so the host drops the header's
   // traffic-light inset and menu placeholder; the Explorer moves its toggle
@@ -165,7 +181,7 @@ export function installEdgePeek(options: {
   function measureHeader(side: Side, toggle: Element) {
     unpinHeader(); header = null;
     const root = Array.from(document.querySelectorAll(HEADER)).find(visible);
-    if (!root || (side === 'right' && !inside(toggle, root))) return;
+    if (!root) return;
     const property = side === 'left' ? 'padding-left' : 'padding-right';
     const candidates: { el: Element; padding: number }[] = [];
     let anchor: Element | null | undefined;
@@ -173,14 +189,23 @@ export function installEdgePeek(options: {
       anchor = Array.from(root.querySelectorAll('*')).find(el => !el.querySelector('*') && el.textContent?.trim() && visible(el));
       for (let at = anchor?.parentElement; at && inside(at, root); at = at.parentElement) candidates.push({ el: at, padding: padding(at, property) });
     } else {
-      // The toggle's group (Paseo 0.14: open-in-editor, changes and the
-      // toggle) closes up when the toggle leaves. Its rightmost remaining
-      // control is the anchor. A full-width titlebar drag region and pane
-      // menus outside the group do not move, so they cannot be anchors.
       const controls = (at: Element) => Array.from(at.querySelectorAll(CONTROL)).filter(el => !inside(el, toggle) && !inside(toggle, el) && visible(el));
       let group = toggle.parentElement;
-      while (group && inside(group, root) && group !== root && !controls(group).length) group = group.parentElement;
-      if (!group || group === root || !inside(group, root)) return;
+      if (inside(toggle, root)) {
+        // Older headers move the toggle into the dock. Only its control
+        // group loses width, so the rest of the header stays untouched.
+        while (group && group !== root && !controls(group).length) group = group.parentElement;
+        if (!group || group === root) return;
+      } else {
+        // Paseo 0.18 on macOS keeps the toggle in an absolute titlebar slot
+        // and removes its placeholder in the header when the dock opens.
+        const surface = group?.parentElement;
+        if (!group || !surface || !toggle.closest(WIDE) || !inside(root, surface) ||
+            window.getComputedStyle(group).getPropertyValue('position') !== 'absolute') return;
+        titlebarSlot = group;
+        titlebarSlot.setAttribute(TITLEBAR_SLOT, '');
+        group = root;
+      }
       anchor = controls(group).reduce<Element | null>((best, el) => !best || el.getBoundingClientRect().right > best.getBoundingClientRect().right ? el : best, null);
       candidates.push({ el: group, padding: padding(group, property) });
     }
@@ -191,7 +216,8 @@ export function installEdgePeek(options: {
   // Runs from the observer, after the host's commit and before paint.
   function pinHeader() {
     // Bounded to the opening commit; streaming updates later must not re-measure.
-    if (!header || header.release || !header.anchor.isConnected || document.body.getAttribute(PHASE) !== 'opening') return;
+    if (!header || header.release || !header.anchor.isConnected ||
+        !['preparing', 'opening'].includes(document.body.getAttribute(PHASE) ?? '')) return;
     const r = header.anchor.getBoundingClientRect();
     const shift = header.side === 'left' ? header.edge - r.left : r.right - header.edge;
     if (shift < 1 || shift > 160) return;
@@ -210,14 +236,40 @@ export function installEdgePeek(options: {
     };
   }
   function unpinHeader() { header?.release?.(); if (header) header.release = null; }
-  // Cascade items once the opened sidebar has its committed layout. Runs at
-  // most once per preview, only while it is still sliding in.
-  function revealOnce() {
-    if (!current?.root || !current.activated || current.closing || conceal || document.body.getAttribute(PHASE) !== 'opening' || !options.motion()) return;
-    conceal = options.reveal(current.side);
+  function showPreview() {
+    if (!current || current.closing || document.body.getAttribute(PHASE) !== 'preparing' ||
+        current.toggle.getAttribute('aria-expanded') !== 'true') return false;
+    if (!current.root && current.side === 'right') {
+      const root = rightDock();
+      if (root) {
+        current.root = root;
+        root.setAttribute(OWNER, 'right');
+        root.addEventListener('pointerleave', onPanelLeave);
+      }
+    }
+    const { root, side } = current;
+    if (!root || !dockVisible(side, root)) return false;
+    // The fixed dock can be measured while hidden. Arm the cascade once,
+    // before the slide first exposes it, even if layout and ARIA commit apart.
+    const motion = options.motion();
+    pinHeader();
+    if (motion) conceal = options.reveal(side);
+    window.clearTimeout(phaseTimer);
+    if (motion) {
+      document.body.setAttribute(PHASE, 'opening');
+      phaseTimer = window.setTimeout(finishOpen, 190);
+    } else finishOpen();
+    return true;
+  }
+  function finishOpen() {
+    phaseTimer = 0;
+    document.body.setAttribute(PHASE, 'open');
+    options.onTransition(); considerLeave();
   }
   function cleanup(handoff = false) {
-    stopReveal(); unpinHeader(); header = null;
+    conceal?.(); conceal = null;
+    unpinHeader(); header = null;
+    titlebarSlot?.removeAttribute(TITLEBAR_SLOT); titlebarSlot = null;
     window.clearTimeout(phaseTimer); phaseTimer = 0;
     window.clearTimeout(restoreTimer); restoreTimer = 0;
     window.clearTimeout(leaveTimer); leaveTimer = 0;
@@ -255,7 +307,7 @@ export function installEdgePeek(options: {
         if (nextToggle) current.toggle = nextToggle;
       }
       const closed = !current.toggle.isConnected || current.toggle.getAttribute('aria-expanded') === 'false';
-      if (closed && (!root || !visible(root))) cleanup();
+      if (closed && !dockVisible(current.side, root)) cleanup();
       else awaitClosedLayout();
     });
   }
@@ -286,12 +338,13 @@ export function installEdgePeek(options: {
     if (current.restoring) { if (handoff) cleanup(true); return; }
     if (current.closing && !immediate) return;
     current.closing = true;
-    stopReveal();
     window.clearTimeout(phaseTimer);
     options.onTransition();
-    document.body.setAttribute(PHASE, 'closing');
-    if (immediate || !options.motion()) restore(handoff);
-    else phaseTimer = window.setTimeout(() => restore(), options.quick() ? 120 : 170);
+    if (immediate || !options.motion() || document.body.getAttribute(PHASE) === 'preparing') restore(handoff);
+    else {
+      document.body.setAttribute(PHASE, 'closing');
+      phaseTimer = window.setTimeout(() => restore(), options.quick() ? 120 : 170);
+    }
   }
   function keepOpen() {
     if (!current || !current.root || current.closing) return false;
@@ -325,39 +378,24 @@ export function installEdgePeek(options: {
     clearEnter();
     if (!available() || current || settling || document.body.getAttribute(MARKER) !== null || floating() || edge() !== side) return;
     const toggle = toggleFor(side);
-    if (!toggle || toggle.getAttribute('aria-expanded') !== 'false') return;
-    const panels = options.panels();
-    const left = panels.get('left');
-    // This retained desktop-only handle is absent in compact/mobile layout.
-    if (!left?.querySelector('[data-testid="left-sidebar-resize-handle"]')) return;
-    current = { side, toggle, root: side === 'left' ? left : null, closing: false, restoring: false, activated: false };
+    if (!toggle || toggle.getAttribute('aria-expanded') !== 'false' || !desktop(toggle)) return;
+    const left = side === 'left'
+      ? toggle.closest(WIDE)?.querySelector(LEFT_HOST) ?? options.panels().get('left')
+      : null;
+    if (side === 'left' && !left) return;
+    current = { side, toggle, root: left ?? null, closing: false, restoring: false, activated: false };
     current.root?.addEventListener('pointerleave', onPanelLeave);
     refreshTriggers();
     current.root?.setAttribute(OWNER, side);
     document.body.style.setProperty('--native-polish-peek-time', `${options.motion() ? (options.quick() ? 120 : 170) : 0}ms`);
     document.body.setAttribute(MARKER, side);
-    document.body.setAttribute(PHASE, 'opening');
+    document.body.setAttribute(PHASE, 'preparing');
     options.onTransition();
     measureHeader(side, toggle);
     click(toggle);
     phaseTimer = window.setTimeout(() => {
-      phaseTimer = 0;
-      if (!current || current.closing) return;
-      if (!current.toggle.isConnected) {
-        const nextToggle = toggleFor(current.side);
-        if (nextToggle) current.toggle = nextToggle;
-      }
-      if (!current.root && current.side === 'right') {
-        const root = rightDock();
-        if (root) {
-          current.root = root; root.setAttribute(OWNER, 'right');
-          root.addEventListener('pointerleave', onPanelLeave);
-        }
-      }
-      if (!current.root || current.toggle.getAttribute('aria-expanded') !== 'true') { close(true); return; }
-      document.body.setAttribute(PHASE, 'open');
-      options.onTransition(); considerLeave();
-    }, options.motion() ? 190 : 32);
+      if (!showPreview()) close(true);
+    }, 190);
   }
   const onMove: Listener = event => {
     if (event.pointerType && event.pointerType !== 'mouse') return;
@@ -417,7 +455,7 @@ export function installEdgePeek(options: {
   };
   const onFocus: Listener = () => { window.clearTimeout(blurTimer); blurTimer = 0; refreshTriggers(); };
   const observer = new MutationObserver(records => {
-    const controls = `${LEFT_TOGGLE},${RIGHT_TOGGLE},[data-testid="left-sidebar-resize-handle"],${FLOATING}`;
+    const controls = `${LEFT_TOGGLE},${RIGHT_TOGGLE},${WIDE},${COMPACT},${LEFT_HOST},${LEFT_HANDLE},${FLOATING}`;
     // Refresh gutters only for chrome membership/visibility changes, not for
     // every token streamed into chat or every node rendered inside a pane.
     if (records.some(record => record.target.matches(controls) ||
@@ -440,21 +478,12 @@ export function installEdgePeek(options: {
       return;
     }
     current.activated = true;
-    pinHeader();
-    if (current.side === 'right' && !current.root) {
-      const root = rightDock();
-      if (root) {
-        current.root = root; root.setAttribute(OWNER, 'right');
-        root.addEventListener('pointerleave', onPanelLeave);
-        considerLeave();
-      }
-    }
-    revealOnce();
+    if (!showPreview()) pinHeader();
     // Streaming chat/list updates do not require layout reads or a menu scan.
     if (records.some(record => record.target === document.body || record.target.closest(FLOATING) ||
         Array.from(record.removedNodes).some(node => node.nodeType === 1 && (node.matches(FLOATING) || node.querySelector(FLOATING))))) considerLeave();
   });
-  observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-expanded'] });
+  observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-expanded', 'data-testid'] });
   refreshTriggers();
   document.addEventListener('pointermove', onMove, true);
   document.addEventListener('pointerover', onMove, true);
@@ -470,7 +499,7 @@ export function installEdgePeek(options: {
   window.addEventListener('resize', reset);
   fine.addEventListener('change', reset);
   return {
-    isTransitioning: () => internalClick || settling || Boolean(current && (current.closing || document.body.getAttribute(PHASE) === 'opening')),
+    isTransitioning: () => internalClick || settling || Boolean(current && (current.closing || document.body.getAttribute(PHASE) !== 'open')),
     refresh() { if (!available()) close(true); refreshTriggers(); },
     dispose() {
       disposed = true; close(true); cleanup(); clearEnter(); observer.disconnect(); css.remove();

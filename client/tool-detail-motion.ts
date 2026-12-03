@@ -262,11 +262,15 @@ function findUnfinalizedLinkStart(source: string, scanStart: number): number {
     const prefixSlice = source.slice(scanStart, prefixEnd);
     const filePrefixMatch = prefixSlice.match(/(?:^|(?<=[\s([{"']))file:$/i);
     const tokenStart = filePrefixMatch ? prefixEnd - filePrefixMatch[0].length : prefixEnd;
+    // V8 14.6 can miss supplementary characters when this Unicode property
+    // appears inside the end-anchored character class with the literal suffixes.
     const precededByIdentifier =
       !filePrefixMatch &&
       !hasBangPrefix &&
       tokenStart > scanStart &&
-      /[\p{ID_Continue}$\u200C\u200D)\]]$/u.test(source.slice(Math.max(scanStart, tokenStart - 2), tokenStart));
+      /(?:\p{ID_Continue}|[$\u200C\u200D)\]])$/u.test(
+        source.slice(Math.max(scanStart, tokenStart - 2), tokenStart),
+      );
 
     const labelEnd = index < lastClosingBracket ? findClosedLinkLabelEnd(source, index) : -1;
     const label = source.slice(index + 1, labelEnd === -1 ? source.length : labelEnd);
