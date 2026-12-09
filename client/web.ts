@@ -4,6 +4,7 @@ import { installElasticScroll } from "./elastic-scroll";
 import { installEdgePeek } from "./edge-peek";
 import {
   BOTTOM_SCROLL_EPSILON_PX,
+  classifyLiveTimelineRowCommit,
   isFollowingScrollBottom,
   resolveChatHydrationQuietUntil,
   resolveFollowOutputScroll,
@@ -28,8 +29,10 @@ import {
   TOOL_SHIMMER_TRACK_START_PX,
   findEnteringToolGroupItems,
   isRectOccluded,
+  resolveRevealBackgroundColor,
   resolveToolDetailRevealBoxes,
   shouldKeepToolShimmerActive,
+  splitStreamingRevealChunks,
   toolDetailHeightTransition,
   toolDetailShimmerStyle,
   toolDetailTextTransition,
@@ -59,7 +62,8 @@ interface Animation {
   cancel(): void; finished: Promise<unknown>;
   /** CSS animations only. */
   animationName?: string;
-  effect?: { target?: Element | null; getKeyframes?(): Record<string, unknown>[]; getComputedTiming?(): { progress?: number | null } } | null;
+  currentTime?: number | null;
+  effect?: { target?: Element | null; getKeyframes?(): Record<string, unknown>[]; getComputedTiming?(): { progress?: number | null; localTime?: number | null } } | null;
 }
 interface TextNode { nodeType: number; textContent: string | null; parentElement?: Element | null }
 interface TreeWalker { nextNode(): TextNode | null }
@@ -161,6 +165,7 @@ const WORKSPACE_TITLE_INPUT = '[data-testid^="sidebar-workspace-rename-input-"]'
 const TITLE_REVEAL_HORIZON_MS = 150;
 const PREF_KEY = 'paseo-native-polish:preferences:v1';
 const EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const REVEAL_EASING = 'cubic-bezier(0.4, 0, 0.2, 1)';
 // A slight overshoot (about 1px on the entrance offset) keeps cascading
 // sidebar items lively without reading as a bounce.
 const CASCADE_EASING = 'cubic-bezier(0.34, 1.32, 0.64, 1)';
@@ -184,12 +189,20 @@ function hasAncestor(el: Element, ancestors: Iterable<Element>): boolean {
 }
 
 function nearestPaintedBackground(element: Element): string {
+  const layers: string[] = [];
   for (let current: Element | null = element; current; current = current.parentElement) {
-    const background = window.getComputedStyle(current).getPropertyValue('background-color');
+    const style = window.getComputedStyle(current);
+    const display = style.getPropertyValue('display').trim();
+    // Skip inline text highlights (such as inline `<code>` pills) so line covers
+    // match the enclosing Thinking box or panel surface instead of a token pill.
+    if (current.matches('code, kbd, mark, samp') || display.startsWith('inline')) continue;
+    const background = style.getPropertyValue('background-color');
     const transparent = background === 'transparent' || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)$/i.test(background);
-    if (background && !transparent) return background;
+    if (!background || transparent) continue;
+    layers.push(background);
+    if (/^rgb\(/i.test(background.trim())) break;
   }
-  return 'transparent';
+  return resolveRevealBackgroundColor(layers);
 }
 
 function textSliceRange(owner: Element, start: number, end?: number): { range: TextRange; anchor: Element } | null {
@@ -576,7 +589,7 @@ function captureTree(target: Element): Tree | null {
 }
 
 // Keep in step with package.json. leaseMotion uses it to pick which bundle owns the window.
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 
 export function installMotion(): () => void {
   if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof window === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
@@ -1185,14 +1198,37 @@ function installWebMotion(): () => void {
     box: Element;
     committedHeight: number;
     contentHeight: number;
+    chat: Element | null;
+    isAssistantStream: boolean;
+  }
+  interface DetachedStreamRevealSlice {
+    startOffset: number;
+    endOffset: number;
+    durationMs: number;
+    startDelayMs: number;
+    elapsedMs: number;
+    coverFrames: Record<string, string | number>[];
+    backdropFrames: Record<string, string | number>[];
+  }
+  interface PendingStreamHandoff {
+    text?: string;
+    reveals: DetachedStreamRevealSlice[];
+    expires: number;
   }
   interface ToolDetailReveal {
     owner: Element;
+    chat: Element | null;
+    isAssistantStream: boolean;
     clipBoxes: Element[];
     startOffset: number;
     endOffset: number;
+    coverFrames: Record<string, string | number>[];
     backdropFrames: Record<string, string | number>[];
     durationMs: number;
+    startDelayMs: number;
+    initialElapsedMs: number;
+    startedAt: number;
+    animation?: Animation;
     root: Element;
     blurLayer: Element;
     tintLayer: Element;
@@ -1201,6 +1237,12 @@ function installWebMotion(): () => void {
     restoreHost: () => void;
   }
   let toolDetailText = new Map<Element, ToolDetailTextState>();
+  const seenChatStreamDetails = new WeakMap<Element, {
+    contextKey: string;
+    toolDetails: Set<string>;
+    streamRows: Set<string>;
+  }>();
+  const pendingStreamHandoffs = new Map<Element, PendingStreamHandoff>();
   const toolDetailHeightTweens = new WeakMap<Element, {
     scrollBox: Element | null;
     measureNaturalHeight: () => number;
@@ -2544,6 +2586,7 @@ function installWebMotion(): () => void {
     const clipBounds = reveal.clipBoxes.filter(el => el.isConnected).map(rect);
     const occludingRects = occluderRectsFor(reveal.owner, collectVisibleOccluders(OVERLAY_OCCLUDER), true);
     const rawBoxes = Array.from(slice.range.getClientRects()).filter(box => box.width > 0 && box.height > 0);
+    if (rawBoxes.length === 0) return false;
     const boxes = resolveToolDetailRevealBoxes({
       glyphBoxes: rawBoxes,
       ownerRect: rect(reveal.root),
@@ -2552,6 +2595,7 @@ function installWebMotion(): () => void {
       maxBoxes: 40,
     });
     const backgroundColor = nearestPaintedBackground(slice.anchor);
+    const currentBlurDelay = reveal.startDelayMs - Math.round(revealElapsedMs(reveal));
     while (reveal.blurCovers.length < boxes.length) {
       const blurCover = document.createElement('div');
       blurCover.style.setProperty('position', 'absolute', 'important');
@@ -2563,7 +2607,8 @@ function installWebMotion(): () => void {
         try {
           blurCover.animate(reveal.backdropFrames, {
             duration: reveal.durationMs,
-            easing: EASING,
+            delay: currentBlurDelay === 0 ? 0 : currentBlurDelay,
+            easing: REVEAL_EASING,
             fill: 'both',
           });
         } catch { /* ignore unsupported backdrop-filter animation */ }
@@ -2590,7 +2635,7 @@ function installWebMotion(): () => void {
       }
       tintCover.style.setProperty('background-color', backgroundColor, 'important');
     });
-    return boxes.length > 0;
+    return true;
   }
   function tickToolDetailReveals() {
     revealFrame = 0;
@@ -2621,18 +2666,221 @@ function installWebMotion(): () => void {
       }
     };
   }
+  function revealElapsedMs(reveal: ToolDetailReveal): number {
+    const currentTime = reveal.animation?.currentTime;
+    const localElapsed =
+      typeof currentTime === 'number' && Number.isFinite(currentTime)
+        ? Math.max(0, currentTime)
+        : Math.max(0, Date.now() - reveal.startedAt);
+    return reveal.initialElapsedMs + localElapsed;
+  }
+  function hasHeaderShimmer(header: Element | null): boolean {
+    if (!header) return false;
+    if (all(header, '[style*="--paseo-shimmer"],[data-native-polish-shimmer-overlay]').length > 0) return true;
+    return all(header, '*').some((el) => {
+      if (el.closest('[data-native-polish-shimmer-overlay]')) return false;
+      const anim = window.getComputedStyle(el).getPropertyValue('animation-name');
+      return Boolean(anim && anim !== 'none');
+    });
+  }
+  function chatStreamSeenFor(chat: Element): { contextKey: string; toolDetails: Set<string>; streamRows: Set<string> } {
+    const contextKey = chats.get(chat)?.contextKey ?? chatContextKey(chat);
+    let seen = seenChatStreamDetails.get(chat);
+    if (!seen || seen.contextKey !== contextKey) {
+      seen = { contextKey, toolDetails: new Set(), streamRows: new Set() };
+      seenChatStreamDetails.set(chat, seen);
+    }
+    while (seen.toolDetails.size > 5000) seen.toolDetails.delete(seen.toolDetails.values().next().value!);
+    while (seen.streamRows.size > 2000) seen.streamRows.delete(seen.streamRows.values().next().value!);
+    return seen;
+  }
+  function mountTextReveal(input: {
+    host: Element;
+    owner: Element;
+    detailChat: Element | null;
+    scrollBox: Element | null;
+    startOffset: number;
+    endOffset: number;
+    durationMs: number;
+    startDelayMs?: number;
+    initialElapsedMs?: number;
+    coverFrames: Record<string, string | number>[];
+    backdropFrames: Record<string, string | number>[];
+    isAssistantStream: boolean;
+  }): boolean {
+    const {
+      host,
+      owner,
+      detailChat,
+      scrollBox,
+      startOffset,
+      endOffset,
+      durationMs,
+      startDelayMs = 0,
+      initialElapsedMs = 0,
+      coverFrames,
+      backdropFrames,
+      isAssistantStream,
+    } = input;
+    const roundedDelay = Math.max(0, Math.round(startDelayMs));
+    const roundedElapsed = Math.max(0, Math.round(initialElapsedMs));
+    if (roundedElapsed >= roundedDelay + durationMs - 16) return false;
+    if (!textSliceRange(owner, startOffset, endOffset)) return false;
+    const restoreHost = retainRevealHostPosition(host);
+    const root = document.createElement('div');
+    root.setAttribute('data-native-polish-ghost', '');
+    root.setAttribute('aria-hidden', 'true');
+    root.setAttribute('inert', '');
+    root.style.setProperty('position', 'absolute', 'important');
+    root.style.setProperty('inset', '0', 'important');
+    root.style.setProperty('pointer-events', 'none', 'important');
+    root.style.setProperty('z-index', '1', 'important');
+    const blurLayer = document.createElement('div');
+    blurLayer.style.setProperty('position', 'absolute', 'important');
+    blurLayer.style.setProperty('inset', '0', 'important');
+    blurLayer.style.setProperty('pointer-events', 'none', 'important');
+    const tintLayer = document.createElement('div');
+    tintLayer.style.setProperty('position', 'absolute', 'important');
+    tintLayer.style.setProperty('inset', '0', 'important');
+    tintLayer.style.setProperty('pointer-events', 'none', 'important');
+    root.appendChild(blurLayer);
+    root.appendChild(tintLayer);
+    host.appendChild(root);
+    const clipBoxes: Element[] = [];
+    if (scrollBox) clipBoxes.push(scrollBox);
+    if (detailChat && detailChat !== scrollBox) clipBoxes.push(detailChat);
+    const reveal: ToolDetailReveal = {
+      owner,
+      chat: detailChat,
+      isAssistantStream,
+      clipBoxes,
+      startOffset,
+      endOffset,
+      coverFrames,
+      backdropFrames,
+      durationMs,
+      startDelayMs: roundedDelay,
+      initialElapsedMs: roundedElapsed,
+      startedAt: Date.now(),
+      animation: undefined,
+      root,
+      blurLayer,
+      tintLayer,
+      blurCovers: [],
+      tintCovers: [],
+      restoreHost,
+    };
+    toolDetailReveals.add(reveal);
+    ghosts.add(root);
+    if (!syncToolDetailReveal(reveal)) {
+      root.remove(); ghosts.delete(root); toolDetailReveals.delete(reveal); reveal.restoreHost();
+      return false;
+    }
+    if (!revealFrame) revealFrame = window.requestAnimationFrame(tickToolDetailReveals);
+    const netDelay = roundedDelay - roundedElapsed;
+    reveal.animation = animate(tintLayer, coverFrames, () => {
+      root.remove(); ghosts.delete(root); toolDetailReveals.delete(reveal); reveal.restoreHost();
+    }, netDelay === 0 ? 0 : netDelay, durationMs, REVEAL_EASING);
+    return true;
+  }
+  function mountBurstTextReveals(input: {
+    host: Element;
+    owner: Element;
+    detailChat: Element | null;
+    scrollBox: Element | null;
+    text: string;
+    startOffset: number;
+    endOffset: number;
+    pace: 'gentle' | 'quick';
+    durationMs: number;
+    coverFrames: Record<string, string | number>[];
+    backdropFrames: Record<string, string | number>[];
+    isAssistantStream: boolean;
+  }): number {
+    const chunks = splitStreamingRevealChunks({
+      text: input.text,
+      startOffset: input.startOffset,
+      endOffset: input.endOffset,
+      pace: input.pace,
+    });
+    let maxDelayMs = 0;
+    for (const chunk of chunks) {
+      if (
+        mountTextReveal({
+          host: input.host,
+          owner: input.owner,
+          detailChat: input.detailChat,
+          scrollBox: input.scrollBox,
+          startOffset: chunk.startOffset,
+          endOffset: chunk.endOffset,
+          durationMs: input.durationMs,
+          startDelayMs: chunk.delayMs,
+          initialElapsedMs: 0,
+          coverFrames: input.coverFrames,
+          backdropFrames: input.backdropFrames,
+          isAssistantStream: input.isAssistantStream,
+        })
+      ) {
+        maxDelayMs = Math.max(maxDelayMs, chunk.delayMs);
+      }
+    }
+    return maxDelayMs;
+  }
   function animateGrowingToolText(allow: boolean) {
     const { messages, timeline, pace } = getPreferences();
+    const now = Date.now();
     for (const reveal of Array.from(toolDetailReveals)) {
+      if (!reveal.owner.isConnected && allow && reveal.isAssistantStream && reveal.chat && visibleChats.has(reveal.chat)) {
+        const elapsedMs = revealElapsedMs(reveal);
+        if (elapsedMs < reveal.startDelayMs + reveal.durationMs - 16) {
+          let pendingHandoff = pendingStreamHandoffs.get(reveal.chat);
+          if (!pendingHandoff || pendingHandoff.expires <= now) {
+            pendingHandoff = { reveals: [], expires: now + 2000 };
+            pendingStreamHandoffs.set(reveal.chat, pendingHandoff);
+          }
+          pendingHandoff.expires = Math.max(pendingHandoff.expires, now + 2000);
+          pendingHandoff.reveals.push({
+            startOffset: reveal.startOffset,
+            endOffset: reveal.endOffset,
+            durationMs: reveal.durationMs,
+            startDelayMs: reveal.startDelayMs,
+            elapsedMs,
+            coverFrames: reveal.coverFrames,
+            backdropFrames: reveal.backdropFrames,
+          });
+        }
+      }
       if (!syncToolDetailReveal(reveal)) active.get(reveal.tintLayer)?.();
     }
+
+    if (!allow || !messages) {
+      for (const chat of visibleChats) {
+        const seen = chatStreamSeenFor(chat);
+        for (const row of all(chat, HISTORY_ROW)) {
+          const id = row.getAttribute('data-history-row-id') ?? '';
+          if (id && row.querySelector('[data-testid="assistant-message"], [data-testid="native-polish-streaming-assistant"]')) {
+            seen.streamRows.add(id);
+          }
+        }
+      }
+    }
+
+    const chatRowsCache = new Map<Element, Element[]>();
+    const rowsForChat = (chat: Element): Element[] => {
+      let rows = chatRowsCache.get(chat);
+      if (!rows) {
+        rows = all(chat, HISTORY_ROW);
+        chatRowsCache.set(chat, rows);
+      }
+      return rows;
+    };
 
     const next = new Map<Element, ToolDetailTextState>();
     const targets: Array<{ detail: Element; owner: Element; isToolDetail: boolean; isStreaming: boolean }> = [];
     for (const tool of live(TOOL).slice(-80)) {
       if (tool.matches('[data-testid="tool-call-group"]')) continue;
       const header = firstBoxChild(tool);
-      const isStreaming = Boolean(header && all(header, '[style*="--paseo-shimmer"],[data-native-polish-shimmer-overlay]').length > 0);
+      const isStreaming = hasHeaderShimmer(header);
       for (const detail of Array.from(tool.children).slice(1)) {
         if (detail.matches(TOOL) || detail.querySelector(TOOL)) continue;
         targets.push({
@@ -2652,7 +2900,15 @@ function installWebMotion(): () => void {
       const previous = toolDetailText.get(detail);
       if (previous && previous.owner !== owner) {
         for (const reveal of Array.from(toolDetailReveals)) {
-          if (reveal.owner === previous.owner) active.get(reveal.tintLayer)?.();
+          if (reveal.owner !== previous.owner) continue;
+          if (
+            reveal.endOffset <= text.length &&
+            text.slice(0, reveal.endOffset) === previous.text.slice(0, reveal.endOffset)
+          ) {
+            reveal.owner = owner;
+          } else {
+            active.get(reveal.tintLayer)?.();
+          }
         }
       }
       const layout = measureToolDetailLayout(owner, text, previous);
@@ -2662,7 +2918,7 @@ function installWebMotion(): () => void {
         detailChat &&
           (detailChat.getAttribute('data-native-polish-hydrating') === 'true' ||
             !detailChatState ||
-            Date.now() < detailChatState.hydrationQuietUntil),
+            now < detailChatState.hydrationQuietUntil),
       );
       if (detailChatHydrating) {
         for (const reveal of Array.from(toolDetailReveals)) {
@@ -2677,27 +2933,80 @@ function installWebMotion(): () => void {
         if (layout.scrollContent) riseFor(toolDetailRises, layout.scrollContent)?.cancel();
       }
       const canAnimateTextReveal = allow && !detailChatHydrating && (isToolDetail ? timeline : messages);
-      const canAnimateDetail = canAnimateTextReveal && Date.now() >= quietUntil;
+      const canAnimateDetail = canAnimateTextReveal && now >= quietUntil;
       const manualDisclosure = pending?.disclosure?.element === detail.closest(TOOL);
 
+      const seen = detailChat ? chatStreamSeenFor(detailChat) : null;
+      const detailRow = detail.closest(HISTORY_ROW);
+      const detailRowId = detailRow?.getAttribute('data-history-row-id') ?? '';
+      let toolDetailKey = '';
+      if (isToolDetail && detailRow && detailRowId) {
+        const toolEl = detail.closest(TOOL);
+        const toolsInRow = all(detailRow, TOOL);
+        const toolIndex = toolEl ? Math.max(0, toolsInRow.indexOf(toolEl)) : 0;
+        const detailIndex = toolEl ? Math.max(0, Array.from(toolEl.children).indexOf(detail) - 1) : 0;
+        toolDetailKey = `${detailRowId}:t${toolIndex}:d${detailIndex}`;
+      }
+      const alreadySeenDetail = isToolDetail
+        ? Boolean(toolDetailKey && seen?.toolDetails.has(toolDetailKey))
+        : Boolean(detailRowId && seen?.streamRows.has(detailRowId));
+      if (text.length > 0 && seen) {
+        if (isToolDetail) {
+          if (toolDetailKey) seen.toolDetails.add(toolDetailKey);
+        } else if (detailRowId) {
+          seen.streamRows.add(detailRowId);
+        }
+      }
+
+      const liveTurnInChat = Boolean(
+        detailChat &&
+          (detailChat.querySelector('[data-testid="turn-working-indicator"]') ||
+            detailChatState?.running),
+      );
+      const isNearChatTail = (() => {
+        if (!detailChat || !detailRow) return true;
+        const chatRows = rowsForChat(detailChat);
+        const idx = chatRows.indexOf(detailRow);
+        return idx >= 0 && chatRows.length - 1 - idx <= 3;
+      })();
+      const isLiveStreamingDetail =
+        isStreaming || (Boolean(detailChat) && liveTurnInChat && isNearChatTail);
+
+      const canRevealInitialBurst =
+        previous === undefined &&
+        text.length > 0 &&
+        !alreadySeenDetail &&
+        !detailChatState?.userScrolledUp &&
+        (isToolDetail
+          ? !manualDisclosure && (detailChat ? isLiveStreamingDetail : isStreaming)
+          : !detailChat || liveTurnInChat || isNearChatTail);
+
       let committedHeight = layout.naturalHeight;
-      if (isToolDetail && previous && text !== previous.text && canAnimateDetail && !manualDisclosure) {
+      const shouldCheckHeight =
+        isToolDetail &&
+        canAnimateDetail &&
+        !manualDisclosure &&
+        (previous ? text !== previous.text : canRevealInitialBurst && layout.naturalHeight > 32);
+      if (shouldCheckHeight) {
         const heightTransition = toolDetailHeightTransition({
-          previousHeight: previous.committedHeight,
+          previousHeight: previous ? previous.committedHeight : 24,
           currentHeight: layout.naturalHeight,
-          inFlightHeight: previous.box === layout.box ? layout.inFlightHeight : null,
+          inFlightHeight: previous && previous.box === layout.box ? layout.inFlightHeight : null,
         });
+        const heightDurationMs = previous
+          ? duration()
+          : Math.min(440, duration() + (pace === 'quick' ? 90 : 180));
         if (heightTransition) {
           // Finish the old owner before saving the new temporary styles, or
           // its cleanup can remove the replacement animation's clipping.
           active.get(layout.box)?.();
-          const finishChatHeight = beginChatHeightAnimation(detailChat, layout.box);
+          const finishChatHeight = beginChatHeightAnimation(detailChat, layout.box, heightDurationMs);
           let restore = temporaryStyles(layout.box, heightTransition.styles);
           const animation = animate(layout.box, heightTransition.keyframes, (cancelled) => {
             toolDetailHeightTweens.delete(layout.box);
             restore();
             finishChatHeight(cancelled);
-          }, 0, duration());
+          }, 0, heightDurationMs);
           const effect = animation?.effect;
           if (effect?.target === layout.box) {
             toolDetailHeightTweens.set(layout.box, {
@@ -2716,7 +3025,7 @@ function installWebMotion(): () => void {
               },
             });
           }
-        } else if (layout.inFlightHeight !== null && previous.box === layout.box) {
+        } else if (previous && layout.inFlightHeight !== null && previous.box === layout.box) {
           if (Math.abs(layout.naturalHeight - previous.committedHeight) < 2) {
             committedHeight = previous.committedHeight;
           } else {
@@ -2724,7 +3033,8 @@ function installWebMotion(): () => void {
           }
         }
         if (
-          isStreaming &&
+          previous &&
+          isLiveStreamingDetail &&
           layout.scrollBox &&
           layout.scrollContent &&
           layout.naturalHeight >= layout.maxHeight - 1 &&
@@ -2745,71 +3055,38 @@ function installWebMotion(): () => void {
         box: layout.box,
         committedHeight,
         contentHeight: layout.contentHeight,
+        chat: detailChat,
+        isAssistantStream: !isToolDetail,
       });
 
-      if (!(isToolDetail ? canAnimateDetail : canAnimateTextReveal)) continue;
+      if (!(isToolDetail ? canAnimateDetail : canAnimateTextReveal && now >= quietUntil)) continue;
       const baselineText =
         previous !== undefined
           ? previous.text
-          : isToolDetail && isStreaming && !manualDisclosure && text.length > 0 && text.length <= 48
+          : canRevealInitialBurst
             ? ''
             : undefined;
       const transition = toolDetailTextTransition(baselineText, text, pace);
       if (!transition) continue;
 
       // Cover only the appended glyph rectangles with a paired backdrop-blur
-      // layer and background-coloured tint layer, then fade them together
-      // at the selected pace. Keeping `root` and `blurLayer` at opacity 1 avoids creating a
-      // CSS Backdrop Root while the host remains the sole text painter.
-      if (!textSliceRange(owner, transition.enteringStart, transition.enteringEnd)) continue;
-      const host = detail;
-      const restoreHost = retainRevealHostPosition(host);
-      const root = document.createElement('div');
-      root.setAttribute('data-native-polish-ghost', '');
-      root.setAttribute('aria-hidden', 'true');
-      root.setAttribute('inert', '');
-      root.style.setProperty('position', 'absolute', 'important');
-      root.style.setProperty('inset', '0', 'important');
-      root.style.setProperty('pointer-events', 'none', 'important');
-      root.style.setProperty('z-index', '1', 'important');
-      const blurLayer = document.createElement('div');
-      blurLayer.style.setProperty('position', 'absolute', 'important');
-      blurLayer.style.setProperty('inset', '0', 'important');
-      blurLayer.style.setProperty('pointer-events', 'none', 'important');
-      const tintLayer = document.createElement('div');
-      tintLayer.style.setProperty('position', 'absolute', 'important');
-      tintLayer.style.setProperty('inset', '0', 'important');
-      tintLayer.style.setProperty('pointer-events', 'none', 'important');
-      root.appendChild(blurLayer);
-      root.appendChild(tintLayer);
-      host.appendChild(root);
-      const clipBoxes: Element[] = [];
-      if (layout.scrollBox) clipBoxes.push(layout.scrollBox);
-      if (detailChat && detailChat !== layout.scrollBox) clipBoxes.push(detailChat);
-      const reveal: ToolDetailReveal = {
+      // layer and background-coloured tint layer, staggering multi-word bursts
+      // across word-aligned chunks so block-delivered thoughts and replies
+      // visibly stream in while keeping the host as the sole text painter.
+      mountBurstTextReveals({
+        host: detail,
         owner,
-        clipBoxes,
+        detailChat,
+        scrollBox: layout.scrollBox,
+        text,
         startOffset: transition.enteringStart,
         endOffset: transition.enteringEnd,
-        backdropFrames: transition.backdrop,
+        pace,
         durationMs: transition.durationMs,
-        root,
-        blurLayer,
-        tintLayer,
-        blurCovers: [],
-        tintCovers: [],
-        restoreHost,
-      };
-      toolDetailReveals.add(reveal);
-      ghosts.add(root);
-      if (!syncToolDetailReveal(reveal)) {
-        root.remove(); ghosts.delete(root); toolDetailReveals.delete(reveal); reveal.restoreHost();
-        continue;
-      }
-      if (!revealFrame) revealFrame = window.requestAnimationFrame(tickToolDetailReveals);
-      animate(tintLayer, transition.cover, () => {
-        root.remove(); ghosts.delete(root); toolDetailReveals.delete(reveal); reveal.restoreHost();
-      }, 0, transition.durationMs);
+        coverFrames: transition.cover,
+        backdropFrames: transition.backdrop,
+        isAssistantStream: !isToolDetail,
+      });
     }
     for (const [detail, state] of toolDetailText) {
       if (!next.has(detail) && detail.isConnected) {
@@ -2817,6 +3094,19 @@ function installWebMotion(): () => void {
         if (!detailChat || visibleChats.has(detailChat)) {
           next.set(detail, state);
         }
+      } else if (!detail.isConnected && allow && state.isAssistantStream && state.chat && visibleChats.has(state.chat)) {
+        let pendingHandoff = pendingStreamHandoffs.get(state.chat);
+        if (!pendingHandoff || pendingHandoff.expires <= now) {
+          pendingHandoff = { reveals: [], expires: now + 2000 };
+          pendingStreamHandoffs.set(state.chat, pendingHandoff);
+        }
+        pendingHandoff.text = state.text;
+        pendingHandoff.expires = Math.max(pendingHandoff.expires, now + 2000);
+      }
+    }
+    for (const [handoffChat, pendingHandoff] of Array.from(pendingStreamHandoffs)) {
+      if (!handoffChat.isConnected || pendingHandoff.expires <= now) {
+        pendingStreamHandoffs.delete(handoffChat);
       }
     }
     toolDetailText = next;
@@ -2959,8 +3249,9 @@ function installWebMotion(): () => void {
       if (localAnswer && (el === localAnswer || hasAncestor(el, [localAnswer]))) continue;
       if (el === chat || hasAncestor(el, [chat])) stop();
     }
+    pendingStreamHandoffs.delete(chat);
     for (const reveal of Array.from(toolDetailReveals)) {
-      if (hasAncestor(reveal.root, [chat]) || hasAncestor(reveal.owner, [chat])) {
+      if (reveal.chat === chat || hasAncestor(reveal.root, [chat]) || hasAncestor(reveal.owner, [chat])) {
         active.get(reveal.tintLayer)?.();
         reveal.root.remove();
         ghosts.delete(reveal.root);
@@ -3282,6 +3573,22 @@ function installWebMotion(): () => void {
       const removedRowCount = old
         ? Array.from(old.rowIds).filter((id) => !currentRowIds.has(id)).length
         : 0;
+      const addedHasUserMessage = Boolean(
+        old &&
+          rows.some((row) => {
+            const id = row.getAttribute('data-history-row-id') ?? '';
+            return Boolean(id && !old.rowIds.has(id) && row.querySelector(USER_MESSAGE));
+          }),
+      );
+      const { virtualizedHeadEviction, liveAgentTailBurst } = old
+        ? classifyLiveTimelineRowCommit({
+            previousRowIds: Array.from(old.rowIds),
+            currentRowIds: Array.from(currentRowIds),
+            wasRunning: old.running,
+            running,
+            addedHasUserMessage,
+          })
+        : { virtualizedHeadEviction: false, liveAgentTailBurst: false };
       const previousQuestion = chatQuestions.get(chat);
       const questionPresent = Boolean(chat.querySelector('[data-testid="question-form-card"]'));
       const submitUntil = previousQuestion?.contextKey === contextKey && !conversationSwitched && !contextChanged
@@ -3317,7 +3624,7 @@ function installWebMotion(): () => void {
           !contextChanged &&
           now >= (old?.hydrationQuietUntil ?? 0) &&
           (addedRowCount === 1 || (questionResolution && addedRowCount > 0)) &&
-          (removedRowCount === 0 || questionResolution) &&
+          (removedRowCount === 0 || questionResolution || virtualizedHeadEviction) &&
           rows.some((row) => {
             const id = row.getAttribute('data-history-row-id') ?? '';
             return Boolean(id && !old?.seen.has(id) && row.querySelector(USER_MESSAGE));
@@ -3345,6 +3652,8 @@ function installWebMotion(): () => void {
         removedRowCount,
         hasEnteringUserMessage: prelimEnteringUserMessage,
         handoffSwapCommit: handoffActive,
+        virtualizedHeadEviction,
+        liveAgentTailBurst,
         completedFooterPending: Boolean(old && !running && now < old.completedFooterPendingUntil),
         handoffTransition: handoffActive,
         suppressDisclosureMotion,
@@ -3443,8 +3752,17 @@ function installWebMotion(): () => void {
       const seenWorkedFooters = old?.seenWorkedFooters ?? new Set<string>();
       const candidates = allow ? old?.pending ?? new Set<string>() : new Set<string>();
       const currentIds = new Set(rows.map((row) => row.getAttribute('data-history-row-id') ?? '').filter(Boolean));
+      const { virtualizedHeadEviction: rowCommitHeadEviction } = old
+        ? classifyLiveTimelineRowCommit({
+            previousRowIds: Array.from(old.rowIds),
+            currentRowIds: Array.from(currentIds),
+            wasRunning: old.running,
+            running,
+            addedHasUserMessage: false,
+          })
+        : { virtualizedHeadEviction: false };
       const hadRemovedRowId = Boolean(
-        old && Array.from(old.rowIds).some((prevId) => !currentIds.has(prevId)),
+        old && !rowCommitHeadEviction && Array.from(old.rowIds).some((prevId) => !currentIds.has(prevId)),
       );
       const userSigCounts = new Map<string, number>();
       for (const row of rows) {
@@ -3536,7 +3854,83 @@ function installWebMotion(): () => void {
       const handoffSwapCommit = Boolean(!stream && (old?.stream || handoffRow));
       const handoffTransition = Boolean(!stream && (old?.stream || old?.handoff || handoffRow));
       let handoffQuietUntil = handoffSwapCommit ? Date.now() + 180 : old?.handoffQuietUntil ?? 0;
-      if (handoffRow) handoff = null;
+      if (handoffRow) {
+        handoff = null;
+        const handoffId = handoffRow.getAttribute('data-history-row-id') ?? '';
+        if (handoffId) chatStreamSeenFor(chat).streamRows.add(handoffId);
+        const handoffState = pendingStreamHandoffs.get(chat);
+        pendingStreamHandoffs.delete(chat);
+        const assistantHost = handoffRow.querySelector('[data-testid="assistant-message"]');
+        const nowMs = Date.now();
+        if (
+          assistantHost &&
+          visible(assistantHost) &&
+          handoffState &&
+          nowMs < handoffState.expires &&
+          allow &&
+          canAnimate() &&
+          getPreferences().messages &&
+          !suppressHydrationMotion &&
+          nowMs >= quietUntil &&
+          !userScrolledUp
+        ) {
+          const finalText = assistantHost.textContent ?? '';
+          if (finalText.length > 0) {
+            const renderedBefore = handoffState.text;
+            let commonLen = finalText.length;
+            if (renderedBefore !== undefined) {
+              const limit = Math.min(renderedBefore.length, finalText.length);
+              commonLen = 0;
+              while (commonLen < limit && renderedBefore[commonLen] === finalText[commonLen]) {
+                commonLen += 1;
+              }
+            }
+            for (const slice of handoffState.reveals) {
+              const clampedEnd = Math.min(slice.endOffset, commonLen);
+              if (clampedEnd > slice.startOffset) {
+                mountTextReveal({
+                  host: assistantHost,
+                  owner: assistantHost,
+                  detailChat: chat,
+                  scrollBox: null,
+                  startOffset: slice.startOffset,
+                  endOffset: clampedEnd,
+                  durationMs: slice.durationMs,
+                  startDelayMs: slice.startDelayMs,
+                  initialElapsedMs: slice.elapsedMs,
+                  coverFrames: slice.coverFrames,
+                  backdropFrames: slice.backdropFrames,
+                  isAssistantStream: false,
+                });
+              }
+            }
+            if (renderedBefore !== undefined && commonLen < finalText.length) {
+              const pace = getPreferences().pace;
+              const suffixTransition = toolDetailTextTransition(
+                renderedBefore.slice(0, commonLen),
+                finalText,
+                pace,
+              );
+              if (suffixTransition) {
+                mountBurstTextReveals({
+                  host: assistantHost,
+                  owner: assistantHost,
+                  detailChat: chat,
+                  scrollBox: null,
+                  text: finalText,
+                  startOffset: suffixTransition.enteringStart,
+                  endOffset: suffixTransition.enteringEnd,
+                  pace,
+                  durationMs: suffixTransition.durationMs,
+                  coverFrames: suffixTransition.cover,
+                  backdropFrames: suffixTransition.backdrop,
+                  isAssistantStream: false,
+                });
+              }
+            }
+          }
+        }
+      }
       const enteringCompactions = new Set<Element>();
       for (const item of all(chat, '[data-testid="stream-item"]')) {
         if (!(item.textContent?.trim() ?? '').startsWith('Compacting')) continue;
@@ -3593,12 +3987,61 @@ function installWebMotion(): () => void {
           atBottom,
           quiet: Date.now() < quietUntil,
         })) candidates.add(id);
+        const hasDetailTextReveal =
+          !isUserMessage &&
+          Array.from(toolDetailReveals).some((reveal) => hasAncestor(reveal.root, [row]));
+        const ownsTextFade =
+          Boolean(row.querySelector('[data-testid="native-polish-streaming-assistant"]')) ||
+          hasDetailTextReveal;
         if (candidates.has(id) && visible(row)) {
           candidates.delete(id);
-          const ownsTextFade = Boolean(row.querySelector('[data-testid="native-polish-streaming-assistant"]'));
           const ownsCompactionEntry = Array.from(enteringCompactions).some((item) => item.closest(HISTORY_ROW) === row);
+          if (hasDetailTextReveal && !suppressRowHydrationMotion && allow && getPreferences().timeline && atBottom && Date.now() >= quietUntil) {
+            const badge = row.querySelector('[data-testid="tool-call-badge"]');
+            const badgeHeader = badge ? firstBoxChild(badge) : null;
+            if (badgeHeader && visible(badgeHeader) && !active.has(badgeHeader)) {
+              animate(badgeHeader, [{ opacity: 0, translate: '0 4px' }, { opacity: 1, translate: '0 0' }], undefined, 0, 180);
+            }
+          }
           if (!suppressRowHydrationMotion && !ownsTextFade && !ownsCompactionEntry && allow && getPreferences().messages && atBottom && Date.now() >= quietUntil && entered++ < 12) {
             pendingRowEntrances.push({ row, isUserMessage });
+          }
+        }
+        const directAssistant = !ownsTextFade ? row.querySelector('[data-testid="assistant-message"]') : null;
+        if (directAssistant && id) {
+          const streamSeen = chatStreamSeenFor(chat);
+          const unseenAssistantInExistingRow = !isNew && row !== handoffRow && !streamSeen.streamRows.has(id);
+          streamSeen.streamRows.add(id);
+          if (
+            unseenAssistantInExistingRow &&
+            visible(directAssistant) &&
+            liveTurn &&
+            !suppressRowHydrationMotion &&
+            allow &&
+            canAnimate() &&
+            getPreferences().messages &&
+            atBottom &&
+            Date.now() >= quietUntil
+          ) {
+            const directText = directAssistant.textContent ?? '';
+            const pace = getPreferences().pace;
+            const directTransition = toolDetailTextTransition('', directText, pace);
+            if (directTransition) {
+              mountBurstTextReveals({
+                host: directAssistant,
+                owner: directAssistant,
+                detailChat: chat,
+                scrollBox: null,
+                text: directText,
+                startOffset: directTransition.enteringStart,
+                endOffset: directTransition.enteringEnd,
+                pace,
+                durationMs: directTransition.durationMs,
+                coverFrames: directTransition.cover,
+                backdropFrames: directTransition.backdrop,
+                isAssistantStream: false,
+              });
+            }
           }
         }
       });
@@ -4492,7 +4935,7 @@ function installWebMotion(): () => void {
     }
     hydrationTimers.clear();
     visibleChats.clear();
-    fileIcons.clear(); toolIcons.clear(); toolShimmers.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
+    fileIcons.clear(); toolIcons.clear(); toolShimmers.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); pendingStreamHandoffs.clear(); agentStates.clear();
     workspaceMeta.clear(); workspaceTitleBaseline.clear(); removeTitleCovers(); titleReveals.clear(); titleRevealKeys.clear();
   }
   function resumeMotion() {

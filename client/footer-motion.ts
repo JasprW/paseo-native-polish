@@ -299,6 +299,47 @@ export function shouldAllowFollowOutputRise(input: {
   );
 }
 
+export function classifyLiveTimelineRowCommit(input: {
+  previousRowIds: readonly string[];
+  currentRowIds: readonly string[];
+  wasRunning: boolean;
+  running: boolean;
+  addedHasUserMessage: boolean;
+}): {
+  virtualizedHeadEviction: boolean;
+  liveAgentTailBurst: boolean;
+} {
+  const { previousRowIds, currentRowIds, wasRunning, running, addedHasUserMessage } = input;
+  if (previousRowIds.length === 0 || currentRowIds.length === 0) {
+    return { virtualizedHeadEviction: false, liveAgentTailBurst: false };
+  }
+  const headSurvivingIndex = previousRowIds.indexOf(currentRowIds[0]!);
+  if (headSurvivingIndex < 0) {
+    return { virtualizedHeadEviction: false, liveAgentTailBurst: false };
+  }
+  const survivingCount = previousRowIds.length - headSurvivingIndex;
+  if (survivingCount <= 0 || currentRowIds.length < survivingCount) {
+    return { virtualizedHeadEviction: false, liveAgentTailBurst: false };
+  }
+  for (let index = 0; index < survivingCount; index += 1) {
+    if (currentRowIds[index] !== previousRowIds[headSurvivingIndex + index]) {
+      return { virtualizedHeadEviction: false, liveAgentTailBurst: false };
+    }
+  }
+  const previousSet = new Set(previousRowIds);
+  const tailAdded = currentRowIds.slice(survivingCount);
+  if (tailAdded.length === 0 || tailAdded.some((id) => previousSet.has(id))) {
+    return { virtualizedHeadEviction: false, liveAgentTailBurst: false };
+  }
+  const virtualizedHeadEviction = headSurvivingIndex > 0 && tailAdded.length === 1;
+  const liveAgentTailBurst =
+    (wasRunning || running) &&
+    !addedHasUserMessage &&
+    tailAdded.length >= 1 &&
+    tailAdded.length <= 4;
+  return { virtualizedHeadEviction, liveAgentTailBurst };
+}
+
 export interface ResolveChatHydrationQuietUntilInput {
   now: number;
   previousQuietUntil: number;
@@ -314,6 +355,8 @@ export interface ResolveChatHydrationQuietUntilInput {
   removedRowCount?: number;
   hasEnteringUserMessage?: boolean;
   handoffSwapCommit?: boolean;
+  virtualizedHeadEviction?: boolean;
+  liveAgentTailBurst?: boolean;
   completedFooterPending?: boolean;
   handoffTransition?: boolean;
   suppressDisclosureMotion?: boolean;
@@ -352,6 +395,8 @@ export function resolveChatHydrationQuietUntil(
     !input.questionResolution &&
     !input.hasEnteringUserMessage &&
     !input.handoffSwapCommit &&
+    !input.virtualizedHeadEviction &&
+    !input.liveAgentTailBurst &&
     (addedRowCount >= 2 || (addedRowCount >= 1 && removedRowCount >= 1));
 
   const shouldStartFullQuietWindow =
@@ -371,7 +416,7 @@ export function resolveChatHydrationQuietUntil(
   const isCurrentlyHydrating = input.now < previousQuietUntil;
   if (isCurrentlyHydrating && !input.hasManualDisclosureCapture) {
     const settlingActivity = input.liveTurn
-      ? (removedRowCount > 0 && !input.handoffSwapCommit) ||
+      ? (removedRowCount > 0 && !input.handoffSwapCommit && !input.virtualizedHeadEviction) ||
         Math.abs(scrollHeightDelta) > 120 ||
         Math.abs(scrollTopDelta) > 120
       : addedRowCount > 0 ||

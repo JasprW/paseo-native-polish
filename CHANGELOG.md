@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.3 · 2026-12-08
+
+- Stream block-delivered Thinking text and fast-bursting assistant replies in across staggered word-aligned chunks with a smooth perceptual opacity curve and progressive Thinking height expansion, including on Paseo 0.20 when no inline shimmer marker is present, without replaying loaded history or virtualized remounts.
+- Sample reveal cover colors from the nearest non-inline container surface (compositing translucent card backgrounds) so reveals inside a Thinking box adopt the box background while ignoring inline code pills.
+- Carry in-flight and queued streaming text fades across completion handoffs to the final assistant message and fade any trailing Markdown text that finalizes at completion, so fast bursts finish streaming in instead of snapping to full opacity.
+- Keep streaming text reveals active when the chat virtualizer unmounts older scrolled-off rows at the top of a long conversation or when a live turn appends a small burst of rows together.
+- Merge adjacent inline Markdown glyph boxes on each line and clip offscreen lines before applying the reveal box limit so scrolled or multi-span bursts still cover their visible lines.
+
 ## 0.5.2 · 2026-12-03
 
 - Restore edge previews on Paseo 0.18 when the collapsed left sidebar has no resize handle. Keep the Explorer titlebar toggle clickable and its neighboring header actions in place.

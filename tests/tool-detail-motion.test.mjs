@@ -12,8 +12,10 @@ import {
   finalizeStreamingMarkdown,
   findEnteringToolGroupItems,
   isRectOccluded,
+  resolveRevealBackgroundColor,
   resolveToolDetailRevealBoxes,
   shouldKeepToolShimmerActive,
+  splitStreamingRevealChunks,
   toolDetailHeightTransition,
   toolDetailShimmerStyle,
   toolDetailTextTransition,
@@ -524,6 +526,103 @@ test("resolveToolDetailRevealBoxes subtracts open modals, popovers, and floating
       },
     ],
   );
+});
+
+test("resolveToolDetailRevealBoxes keeps visible tail lines when scrolled offscreen lines exceed maxBoxes and merges inline spans per line", () => {
+  const ownerRect = { left: 100, top: -900, right: 500, bottom: 300, width: 400, height: 1200 };
+  const scrollBox = { left: 100, top: 100, right: 500, bottom: 300, width: 400, height: 200 };
+
+  // 45 lines scrolled above scrollBox.top (y = -800 .. 95), followed by 2 visible lines
+  // where the second visible line is split across 3 inline Markdown spans (`code`, bold, text).
+  const offscreenBoxes = Array.from({ length: 45 }, (_, index) => ({
+    left: 120,
+    top: -800 + index * 20,
+    right: 360,
+    bottom: -782 + index * 20,
+    width: 240,
+    height: 18,
+  }));
+  const visibleBoxes = [
+    { left: 120, top: 140, right: 340, bottom: 158, width: 220, height: 18 },
+    { left: 120, top: 164, right: 180, bottom: 182, width: 60, height: 18 },
+    { left: 180, top: 164, right: 250, bottom: 182, width: 70, height: 18 },
+    { left: 250, top: 164, right: 390, bottom: 182, width: 140, height: 18 },
+  ];
+
+  const boxes = resolveToolDetailRevealBoxes({
+    glyphBoxes: [...offscreenBoxes, ...visibleBoxes],
+    ownerRect,
+    clipBounds: [scrollBox],
+    maxBoxes: 40,
+  });
+
+  assert.deepEqual(boxes, [
+    {
+      left: 119 - ownerRect.left,
+      top: 139 - ownerRect.top,
+      width: 342 - 119,
+      height: 159 - 139,
+    },
+    {
+      left: 119 - ownerRect.left,
+      top: 163 - ownerRect.top,
+      width: 392 - 119,
+      height: 183 - 163,
+    },
+  ]);
+});
+
+test("splitStreamingRevealChunks keeps short deltas as one reveal and staggers large bursts across word-aligned chunks", () => {
+  // Short incremental deltas stay as one zero-delay reveal.
+  assert.deepEqual(
+    splitStreamingRevealChunks({
+      text: "Alpha bravo",
+      startOffset: 5,
+      endOffset: 11,
+      pace: "gentle",
+    }),
+    [{ startOffset: 5, endOffset: 11, delayMs: 0 }],
+  );
+
+  // A whole Thinking paragraph arriving in one commit splits after whitespace into staggered chunks.
+  const thought =
+    "Let us carefully analyze why fast bursty Thinking blocks pop in without ever fading in during a live turn and ensure each word group streams smoothly.";
+  const gentleChunks = splitStreamingRevealChunks({
+    text: thought,
+    startOffset: 0,
+    endOffset: thought.length,
+    pace: "gentle",
+  });
+  assert.ok(gentleChunks.length >= 4 && gentleChunks.length <= 10);
+  assert.equal(gentleChunks[0].startOffset, 0);
+  assert.equal(gentleChunks.at(-1).endOffset, thought.length);
+  assert.equal(gentleChunks[0].delayMs, 0);
+  for (let i = 1; i < gentleChunks.length; i += 1) {
+    assert.equal(gentleChunks[i].startOffset, gentleChunks[i - 1].endOffset);
+    assert.ok(!/\s/.test(thought[gentleChunks[i].startOffset]), "subsequent chunks begin on a non-whitespace character");
+    assert.ok(gentleChunks[i].delayMs > gentleChunks[i - 1].delayMs, "stagger delays strictly increase");
+  }
+  assert.ok(gentleChunks.at(-1).delayMs <= 360);
+
+  // Quick pace uses a tighter spread, and huge bursts stay bounded to at most 10 chunks.
+  const huge = Array.from({ length: 80 }, (_, idx) => `word${idx}`).join(" ");
+  const quickChunks = splitStreamingRevealChunks({
+    text: huge,
+    startOffset: 0,
+    endOffset: huge.length,
+    pace: "quick",
+  });
+  assert.equal(quickChunks.length, 10);
+  assert.ok(quickChunks.at(-1).delayMs <= 180);
+});
+
+test("resolveRevealBackgroundColor preserves opaque nested card colors and composites translucent surfaces over the panel background", () => {
+  assert.equal(resolveRevealBackgroundColor(["rgb(37, 39, 49)", "rgb(22, 24, 32)"]), "rgb(37, 39, 49)");
+  assert.equal(
+    resolveRevealBackgroundColor(["rgba(0, 0, 0, 0)", "rgba(255, 255, 255, 0.06)", "rgb(22, 24, 32)"]),
+    "rgb(36, 38, 45)",
+  );
+  assert.equal(resolveRevealBackgroundColor(["transparent", "rgba(0, 0, 0, 0)"]), "transparent");
 });
 
 test("isRectOccluded detects when a tool header shimmer is covered by an open modal or dialog", () => {
