@@ -2,20 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   TOOL_DETAIL_TEXT_BLUR_PX,
-  TOOL_LABEL_SHIMMER_UPDATE_FRAMES,
   TOOL_LABEL_TEXT_UPDATE_DURATION_MS,
   TOOL_LABEL_TEXT_UPDATE_FRAMES,
-  TOOL_SHIMMER_DURATION_MS,
-  TOOL_SHIMMER_PEAK_WIDTH_PX,
-  TOOL_SHIMMER_TRACK_END_PX,
-  TOOL_SHIMMER_TRACK_START_PX,
   finalizeStreamingMarkdown,
   findEnteringToolGroupItems,
-  isRectOccluded,
   resolveToolDetailRevealBoxes,
-  shouldKeepToolShimmerActive,
   toolDetailHeightTransition,
-  toolDetailShimmerStyle,
   toolDetailTextTransition,
   toolLabelUpdateTransition,
 } from "../client/tool-detail-motion.ts";
@@ -98,95 +90,6 @@ test("Thinking block height growth animates smoothly and retargets from in-fligh
   });
 });
 
-test("Tool detail shimmer keeps a constant sweep track and locks its initial delay across summary updates", () => {
-  const initial = toolDetailShimmerStyle({ offsetX: 0, now: 420 });
-  assert.deepEqual(initial, {
-    delayMs: -420,
-    offsetX: 0,
-    startPx: TOOL_SHIMMER_TRACK_START_PX,
-    endPx: TOOL_SHIMMER_TRACK_END_PX,
-    durationMs: TOOL_SHIMMER_DURATION_MS,
-    peakWidthPx: TOOL_SHIMMER_PEAK_WIDTH_PX,
-  });
-
-  const updated = toolDetailShimmerStyle({ offsetX: 0, now: 1180, previous: initial });
-  assert.deepEqual(updated, initial);
-});
-
-test("Tool detail shimmer extends its sweep track to cover long label lines", () => {
-  const wide = toolDetailShimmerStyle({ offsetX: 0, now: 0, trackEndPx: 812 });
-  assert.deepEqual(wide, {
-    delayMs: 0,
-    offsetX: 0,
-    startPx: TOOL_SHIMMER_TRACK_START_PX,
-    endPx: 812,
-    durationMs: TOOL_SHIMMER_DURATION_MS,
-    peakWidthPx: TOOL_SHIMMER_PEAK_WIDTH_PX,
-  });
-
-  const secondary = toolDetailShimmerStyle({ offsetX: 140, now: 0, trackEndPx: 812 });
-  assert.equal(secondary.startPx, TOOL_SHIMMER_TRACK_START_PX - 140);
-  assert.equal(secondary.endPx, 812 - 140);
-
-  // Shorter labels keep the existing default track so the sweep cadence does not speed up.
-  const short = toolDetailShimmerStyle({ offsetX: 0, now: 0, trackEndPx: 200 });
-  assert.equal(short.endPx, TOOL_SHIMMER_TRACK_END_PX);
-
-  // Growing a long line extends the track without restarting the locked delay, and the
-  // track never shrinks mid-sweep so later layout jitter cannot pull it back short.
-  const initial = toolDetailShimmerStyle({ offsetX: 0, now: 420, trackEndPx: TOOL_SHIMMER_TRACK_END_PX });
-  const grown = toolDetailShimmerStyle({
-    offsetX: 0,
-    now: 800,
-    trackEndPx: 812,
-    previous: initial,
-  });
-  assert.equal(grown.delayMs, initial.delayMs);
-  assert.equal(grown.endPx, 812);
-
-  const shrunk = toolDetailShimmerStyle({
-    offsetX: 0,
-    now: 900,
-    trackEndPx: 500,
-    previous: grown,
-  });
-  assert.equal(shrunk.delayMs, initial.delayMs);
-  assert.equal(shrunk.endPx, 812);
-});
-
-test("Secondary and remounted tool detail shimmers join the active sweep phase and align their horizontal track", () => {
-  const secondaryMount = toolDetailShimmerStyle({ offsetX: 112.2, now: TOOL_SHIMMER_DURATION_MS + 650 });
-  assert.deepEqual(secondaryMount, {
-    delayMs: -650,
-    offsetX: 112,
-    startPx: TOOL_SHIMMER_TRACK_START_PX - 112,
-    endPx: TOOL_SHIMMER_TRACK_END_PX - 112,
-    durationMs: TOOL_SHIMMER_DURATION_MS,
-    peakWidthPx: TOOL_SHIMMER_PEAK_WIDTH_PX,
-  });
-
-  // Subpixel layout jitter does not rewrite the track, while a real primary-label
-  // width change shifts only the track offset without resetting delayMs.
-  const subpixelUpdate = toolDetailShimmerStyle({
-    offsetX: 112.6,
-    now: TOOL_SHIMMER_DURATION_MS + 900,
-    previous: secondaryMount,
-  });
-  assert.deepEqual(subpixelUpdate, secondaryMount);
-
-  const widenedPrimaryUpdate = toolDetailShimmerStyle({
-    offsetX: 128,
-    now: TOOL_SHIMMER_DURATION_MS + 900,
-    previous: secondaryMount,
-  });
-  assert.deepEqual(widenedPrimaryUpdate, {
-    ...secondaryMount,
-    offsetX: 128,
-    startPx: TOOL_SHIMMER_TRACK_START_PX - 128,
-    endPx: TOOL_SHIMMER_TRACK_END_PX - 128,
-  });
-});
-
 test("Tool labels and summaries fade up from the bottom when their text changes", () => {
   assert.equal(toolLabelUpdateTransition(undefined, { primary: "Ran 1 command", secondary: "" }), null);
   assert.equal(
@@ -206,7 +109,6 @@ test("Tool labels and summaries fade up from the bottom when their text changes"
       animatePrimary: true,
       animateSecondary: false,
       frames: TOOL_LABEL_TEXT_UPDATE_FRAMES,
-      shimmerFrames: TOOL_LABEL_SHIMMER_UPDATE_FRAMES,
       durationMs: TOOL_LABEL_TEXT_UPDATE_DURATION_MS,
     },
   );
@@ -223,88 +125,8 @@ test("Tool labels and summaries fade up from the bottom when their text changes"
         { opacity: 0, transform: "translateY(6px)" },
         { opacity: 1, transform: "translateY(0)" },
       ],
-      shimmerFrames: [
-        { transform: "translateY(6px)" },
-        { transform: "translateY(0)" },
-      ],
       durationMs: 320,
     },
-  );
-});
-
-test("Tool details summary keeps glimmering until the active tail tool group finishes", () => {
-  // Active host shimmer or summary placeholder always keeps the glimmer playing.
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: true,
-      hasPlaceholder: false,
-      isToolGroup: false,
-      isTopLevelTool: true,
-      isTurnRunning: true,
-      isLastTimelineItem: false,
-    }),
-    true,
-  );
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: false,
-      hasPlaceholder: true,
-      isToolGroup: false,
-      isTopLevelTool: true,
-      isTurnRunning: true,
-      isLastTimelineItem: false,
-    }),
-    true,
-  );
-
-  // Between consecutive commands in an unsealed tail tool-call-group while the
-  // turn is still running, the glimmer stays active even when host isLoading drops.
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: false,
-      hasPlaceholder: false,
-      isToolGroup: true,
-      isTopLevelTool: true,
-      isTurnRunning: true,
-      isLastTimelineItem: true,
-    }),
-    true,
-  );
-
-  // Once a non-tool item (thought/message) follows the group or the turn ends,
-  // or for non-group badges (like a completed Thought badge), the glimmer stops.
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: false,
-      hasPlaceholder: false,
-      isToolGroup: true,
-      isTopLevelTool: true,
-      isTurnRunning: true,
-      isLastTimelineItem: false,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: false,
-      hasPlaceholder: false,
-      isToolGroup: true,
-      isTopLevelTool: true,
-      isTurnRunning: false,
-      isLastTimelineItem: true,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldKeepToolShimmerActive({
-      hasHostShimmer: false,
-      hasPlaceholder: false,
-      isToolGroup: false,
-      isTopLevelTool: true,
-      isTurnRunning: true,
-      isLastTimelineItem: true,
-    }),
-    false,
   );
 });
 
@@ -523,22 +345,5 @@ test("resolveToolDetailRevealBoxes subtracts open modals, popovers, and floating
         height: 201 - 179,
       },
     ],
-  );
-});
-
-test("isRectOccluded detects when a tool header shimmer is covered by an open modal or dialog", () => {
-  const labelRect = { left: 120, top: 160, right: 340, bottom: 184, width: 220, height: 24 };
-  assert.equal(isRectOccluded(labelRect, []), false);
-  assert.equal(
-    isRectOccluded(labelRect, [
-      { left: 400, top: 160, right: 700, bottom: 500, width: 300, height: 340 },
-    ]),
-    false,
-  );
-  assert.equal(
-    isRectOccluded(labelRect, [
-      { left: 200, top: 100, right: 600, bottom: 450, width: 400, height: 350 },
-    ]),
-    true,
   );
 });
