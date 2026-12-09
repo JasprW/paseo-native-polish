@@ -5,6 +5,7 @@ import {
   CHAT_HYDRATION_SETTLE_EXTENSION_MS,
   USER_MESSAGE_AFTER_FOOTER_SLIDE_DELAY_MS,
   WORKED_FOOTER_ENTRANCE_DURATION_MS,
+  classifyLiveTimelineRowCommit,
   isFollowingScrollBottom,
   resolveChatHydrationQuietUntil,
   resolveFollowOutputScroll,
@@ -591,5 +592,108 @@ test("chat hydration quiet window stops motion when returning to an inactive tab
       addedRowCount: 1,
     }),
     0,
+  );
+
+  // Virtualizer evicting top rows while a single live tail row or user message arrives is not history hydration
+  assert.equal(
+    resolveChatHydrationQuietUntil({
+      ...base,
+      liveTurn: true,
+      addedRowCount: 1,
+      removedRowCount: 44,
+      virtualizedHeadEviction: true,
+    }),
+    0,
+  );
+
+  // Coalesced live agent burst appending 2 non-user rows at the tail during an active turn is not history hydration
+  assert.equal(
+    resolveChatHydrationQuietUntil({
+      ...base,
+      liveTurn: true,
+      addedRowCount: 2,
+      removedRowCount: 0,
+      liveAgentTailBurst: true,
+    }),
+    0,
+  );
+});
+
+test("classifyLiveTimelineRowCommit distinguishes virtualizer head eviction and live tail bursts from history hydration", () => {
+  const previousRowIds = Array.from({ length: 46 }, (_, i) => `row-${i}`);
+
+  // 44 top rows evicted by the virtualizer while 1 new row appends at the tail
+  assert.deepEqual(
+    classifyLiveTimelineRowCommit({
+      previousRowIds,
+      currentRowIds: ["row-44", "row-45", "row-46"],
+      wasRunning: true,
+      running: true,
+      addedHasUserMessage: false,
+    }),
+    {
+      virtualizedHeadEviction: true,
+      liveAgentTailBurst: true,
+    },
+  );
+
+  // User prompt sent at tail while 38 top rows are evicted by the virtualizer
+  assert.deepEqual(
+    classifyLiveTimelineRowCommit({
+      previousRowIds,
+      currentRowIds: [...previousRowIds.slice(38), "user-next"],
+      wasRunning: false,
+      running: true,
+      addedHasUserMessage: true,
+    }),
+    {
+      virtualizedHeadEviction: true,
+      liveAgentTailBurst: false,
+    },
+  );
+
+  // Coalesced burst of Thinking + streaming assistant rows at the tail of an active or just-finishing turn
+  assert.deepEqual(
+    classifyLiveTimelineRowCommit({
+      previousRowIds: ["row-1", "row-2"],
+      currentRowIds: ["row-1", "row-2", "thinking-3", "assistant-4"],
+      wasRunning: true,
+      running: false,
+      addedHasUserMessage: false,
+    }),
+    {
+      virtualizedHeadEviction: false,
+      liveAgentTailBurst: true,
+    },
+  );
+
+  // Adding multiple rows that include a user message (without question resolution) remains bulk history
+  assert.deepEqual(
+    classifyLiveTimelineRowCommit({
+      previousRowIds: ["row-1", "row-2"],
+      currentRowIds: ["row-1", "row-2", "tool-3", "user-4"],
+      wasRunning: true,
+      running: true,
+      addedHasUserMessage: true,
+    }),
+    {
+      virtualizedHeadEviction: false,
+      liveAgentTailBurst: false,
+    },
+  );
+
+  // Prepending older rows at the top of the timeline remains history hydration
+  assert.deepEqual(
+    classifyLiveTimelineRowCommit({
+      previousRowIds: ["row-10", "row-11"],
+      currentRowIds: ["row-8", "row-9", "row-10", "row-11"],
+      wasRunning: true,
+      running: true,
+      addedHasUserMessage: false,
+    }),
+    {
+      virtualizedHeadEviction: false,
+      liveAgentTailBurst: false,
+    },
   );
 });

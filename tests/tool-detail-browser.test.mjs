@@ -525,6 +525,147 @@ try {
   assert.deepEqual(scroll.bottom, [30, 20], 'bottom-follow scrolling retains active rises');
   assert.deepEqual(scroll.upward, [0, 0], 'scrolling upward cancels both rises');
   await scrollPage.close();
+
+  const burstPage = await browser.newPage();
+  await burstPage.setContent(`
+    <style>
+      body { margin: 0; background: rgb(20, 20, 24); color: rgb(235, 235, 240); font-family: sans-serif; }
+      [data-testid="agent-chat-scroll"] { height: 500px; overflow: auto; background: rgb(20, 20, 24); }
+    </style>
+    <div data-testid="agent-chat-scroll" id="chat">
+      <div data-testid="agent-chat-content">
+        <div data-testid="agent-chat-timeline" id="timeline">
+          <div data-history-row-id="old-0"><div data-testid="assistant-message">Old 0</div></div>
+          <div data-history-row-id="old-1"><div data-testid="assistant-message">Old 1</div></div>
+          <div data-history-row-id="old-2"><div data-testid="assistant-message">Old 2</div></div>
+          <div data-history-row-id="user-1"><div data-testid="user-message"><div data-message-text="true">Prompt</div></div></div>
+        </div>
+        <div id="footer"><div data-testid="turn-working-indicator">Working</div></div>
+      </div>
+    </div>
+  `);
+  await burstPage.addScriptTag({ type: 'module', content: `
+    import { defaults, setPreferences } from '${preferences}';
+    import { installMotion } from '${adapter}';
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function(...args) {
+      const animation = animate.apply(this, args);
+      const overlay = this.parentElement;
+      if (overlay?.hasAttribute('data-native-polish-ghost') && overlay.children[1] === this && window.holdBurstReveals) {
+        animation.pause();
+        animation.currentTime = window.holdBurstRevealTime ?? 40;
+      }
+      return animation;
+    };
+    setPreferences({ ...defaults, edgePeek: false, elasticScroll: false });
+    window.disposeMotion = installMotion();
+  ` });
+  await burstPage.waitForFunction(() => typeof window.disposeMotion === 'function');
+  await burstPage.waitForFunction(() => !document.getElementById('chat').hasAttribute('data-native-polish-hydrating'));
+  const burst = await burstPage.evaluate(async () => {
+    const timeline = document.getElementById('timeline');
+    const chat = document.getElementById('chat');
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const roots = surface => Array.from(surface.querySelectorAll(':scope > [data-native-polish-ghost]'));
+    const finishAll = surface => {
+      for (const overlay of roots(surface)) overlay.children[1].getAnimations()[0]?.finish();
+    };
+    window.holdBurstReveals = true;
+    window.holdBurstRevealTime = 40;
+
+    // 1. Thinking block mounts with >48 chars inside a nested Thinking box background (rgb(37, 39, 49)),
+    //    inline <code> at offset 0, and WITHOUT inline --paseo-shimmer (Paseo 0.20 burst).
+    const thinkingRow = document.createElement('div');
+    thinkingRow.setAttribute('data-history-row-id', 'thinking-burst-1');
+    thinkingRow.innerHTML = `
+      <div data-testid="tool-call-badge" id="thinking-badge">
+        <div><div role="button"><span>Icon</span><div><span>Thought for 1s</span></div></div></div>
+        <div id="thinking-detail"><div><div style="background:rgb(37, 39, 49);padding:8px"><div><code style="background:rgb(60, 65, 80)">web.ts</code> carefully analyzes why fast bursty Thinking blocks pop in without ever fading in during a live turn.</div></div></div></div>
+      </div>
+    `;
+    timeline.appendChild(thinkingRow);
+    await frame(); await frame();
+    const thinkingDetail = document.getElementById('thinking-detail');
+    const thinkingOverlays = roots(thinkingDetail);
+    const thinkingBurstReveals = thinkingOverlays.length;
+    const thinkingDelays = thinkingOverlays.map(overlay => overlay.children[1].getAnimations()[0]?.effect.getTiming().delay ?? 0);
+    const thinkingCoverBg = thinkingOverlays[0]?.children[1]?.firstElementChild?.style.backgroundColor ?? null;
+    const thinkingEasings = thinkingOverlays.map(overlay => overlay.children[1].getAnimations()[0]?.effect.getTiming().easing ?? '');
+
+    // Virtualizer evicting top rows ('old-0', 'old-1') while appending a tool row must NOT cancel the active Thinking reveals!
+    document.querySelector('[data-history-row-id="old-0"]').remove();
+    document.querySelector('[data-history-row-id="old-1"]').remove();
+    const toolRow = document.createElement('div');
+    toolRow.setAttribute('data-history-row-id', 'tool-after-evict');
+    toolRow.innerHTML = '<div data-testid="tool-call-badge"><div><div role="button"><span>Icon</span><div><span>Read file</span></div></div></div></div>';
+    timeline.appendChild(toolRow);
+    await frame(); await frame();
+    const survivedVirtualizerEviction = roots(thinkingDetail).length === thinkingBurstReveals && !chat.hasAttribute('data-native-polish-hydrating');
+    finishAll(thinkingDetail);
+    await Promise.resolve();
+
+    // Virtualized remount of the same Thinking row must NOT replay its text fade.
+    const savedThinkingHtml = thinkingRow.innerHTML;
+    thinkingRow.remove();
+    await frame();
+    const remountedThinking = document.createElement('div');
+    remountedThinking.setAttribute('data-history-row-id', 'thinking-burst-1');
+    remountedThinking.innerHTML = savedThinkingHtml;
+    timeline.insertBefore(remountedThinking, toolRow);
+    await frame(); await frame();
+    const remountedThinkingReveals = roots(remountedThinking.querySelector('#thinking-detail')).length;
+
+    // 2. Streaming assistant mounts with a multi-chunk initial burst, then hands off to assistant-message 40ms into its stream,
+    //    also revealing a trailing link suffix that finalizeStreamingMarkdown held back until completion.
+    const streamRow = document.createElement('div');
+    streamRow.setAttribute('data-history-row-id', 'assistant-burst-1');
+    streamRow.innerHTML = '<div data-testid="native-polish-streaming-assistant" id="stream-burst">Initial burst of streamed response text that spans multiple staggered word chunks. See </div>';
+    timeline.appendChild(streamRow);
+    await frame(); await frame();
+    const streamEl = document.getElementById('stream-burst');
+    const initialStreamReveals = roots(streamEl).length;
+    const streamCoverBg = roots(streamEl)[0]?.children[1]?.firstElementChild?.style.backgroundColor ?? null;
+
+    window.holdBurstRevealTime = 0;
+    // Simulate completion handoff replacing the row content with native assistant-message + newly finalized link text!
+    streamRow.innerHTML = '<div data-testid="assistant-message" id="final-assistant">Initial burst of streamed response text that spans multiple staggered word chunks. See web.ts</div>';
+    await frame(); await frame();
+    const finalAssistant = document.getElementById('final-assistant');
+    const handoffOverlays = roots(finalAssistant);
+    const handoffDelays = handoffOverlays.map(overlay => overlay.children[1].getAnimations()[0]?.effect.getTiming().delay ?? 0);
+    window.holdBurstReveals = false;
+    finishAll(finalAssistant);
+    await Promise.resolve();
+    const cleanedAfterHandoff = roots(finalAssistant).length === 0 && getComputedStyle(finalAssistant).position === 'static';
+
+    window.disposeMotion();
+    return {
+      thinkingBurstReveals,
+      thinkingDelays,
+      thinkingCoverBg,
+      thinkingEasings,
+      survivedVirtualizerEviction,
+      remountedThinkingReveals,
+      initialStreamReveals,
+      streamCoverBg,
+      handoffOverlayCount: handoffOverlays.length,
+      handoffDelays,
+      cleanedAfterHandoff,
+    };
+  });
+  assert.ok(burst.thinkingBurstReveals >= 3, `burst Thinking block should split into staggered streaming chunks: ${JSON.stringify(burst)}`);
+  assert.equal(burst.thinkingDelays[0], 0, `first Thinking chunk starts immediately: ${JSON.stringify(burst)}`);
+  assert.ok(burst.thinkingDelays.every((d, i) => i === 0 || d > burst.thinkingDelays[i - 1]), `Thinking chunk delays strictly increase: ${JSON.stringify(burst)}`);
+  assert.equal(burst.thinkingCoverBg, 'rgb(37, 39, 49)', `Thinking cover adopts nested Thinking box background rather than main chat or inline code pill: ${JSON.stringify(burst)}`);
+  assert.equal(burst.streamCoverBg, 'rgb(20, 20, 24)', `main-chat streaming cover uses the main chat background: ${JSON.stringify(burst)}`);
+  assert.ok(burst.thinkingEasings.every(e => e === 'cubic-bezier(0.4, 0, 0.2, 1)'), `Thinking covers use smooth perceptual fade easing: ${JSON.stringify(burst)}`);
+  assert.equal(burst.survivedVirtualizerEviction, true, `virtualizer head eviction must not cancel active Thinking reveal: ${JSON.stringify(burst)}`);
+  assert.equal(burst.remountedThinkingReveals, 0, `virtualized remount must not replay Thinking fade: ${JSON.stringify(burst)}`);
+  assert.ok(burst.initialStreamReveals >= 2, `initial burst on streaming assistant splits into staggered chunks: ${JSON.stringify(burst)}`);
+  assert.equal(burst.handoffOverlayCount, burst.initialStreamReveals + 1, `completion handoff transfers all in-flight chunks and adds the newly finalized suffix: ${JSON.stringify(burst)}`);
+  assert.ok(burst.handoffDelays[0] < 0 && burst.handoffDelays[1] > 0 && burst.handoffDelays.at(-1) === 0, `transferred chunk 0 has negative delay, queued chunk keeps remaining positive delay, and new suffix starts at 0: ${JSON.stringify(burst)}`);
+  assert.equal(burst.cleanedAfterHandoff, true, `handoff overlays release cleanly on finish: ${JSON.stringify(burst)}`);
+  await burstPage.close();
 } finally {
   await browser.close();
 }
