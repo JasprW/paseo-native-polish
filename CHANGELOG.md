@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 · 2026-12-08
+
+- Use Paseo’s built-in tool loading shimmer so labels and summaries show a single effect.
+
 ## 0.5.2 · 2026-12-03
 
 - Restore edge previews on Paseo 0.18 when the collapsed left sidebar has no resize handle. Keep the Explorer titlebar toggle clickable and its neighboring header actions in place.

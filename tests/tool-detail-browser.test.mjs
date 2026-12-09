@@ -128,6 +128,13 @@ try {
 
   const summaryPage = await browser.newPage();
   await summaryPage.setContent(`
+    <style>
+      @keyframes host-tool-shimmer {
+        from { background-position: -80px 0 }
+        to { background-position: 200px 0 }
+      }
+      .host-shimmer { animation: host-tool-shimmer 1s linear infinite }
+    </style>
     <div data-testid="agent-chat-scroll" style="height:400px;overflow:auto">
       <div data-history-row-id="history">
         <div data-testid="tool-call-group" data-summary="history"><div><div><span>Icon</span><div><span>Earlier summary</span></div></div></div></div>
@@ -147,9 +154,8 @@ try {
     Element.prototype.animate = function(frames, options) {
       if (this.hasAttribute('data-summary')) window.summaryAnimations.push(this.getAttribute('data-summary'));
       if (this.hasAttribute('data-row-entry')) window.summaryAnimations.push('row');
-      if (this.hasAttribute('data-label') || this.getAttribute('data-native-polish-shimmer-text') === 'primary') {
+      if (this.hasAttribute('data-label')) {
         window.labelAnimations.push({
-          target: this.hasAttribute('data-label') ? 'label' : 'shimmer',
           duration: options.duration,
           path: frames.map(frame => frame.transform),
         });
@@ -182,6 +188,7 @@ try {
     row.querySelector('[data-label="live"]').textContent = 'Ran 2 commands';
     await frame(); await frame();
     const labelUpdates = [...window.labelAnimations];
+    const pluginShimmerBetweenCommands = Boolean(row.querySelector('[data-native-polish-shimmer-overlay]'));
     const { getPreferences, setPreferences } = window.summaryPreferences;
     setPreferences({ ...getPreferences(), timeline: false });
     const disabledRow = document.createElement('div');
@@ -200,50 +207,33 @@ try {
     row.parentElement.insertBefore(newRow, document.querySelector('[data-testid="turn-working-indicator"]'));
     await frame(); await frame();
     const withRowEntrance = [...window.summaryAnimations];
-    return { entered, remounted, labelUpdates, afterDisabled, withRowEntrance };
+    return { entered, remounted, labelUpdates, pluginShimmerBetweenCommands, afterDisabled, withRowEntrance };
   });
   assert.deepEqual(summary.entered, ['live'], 'only the new live summary eases in');
   assert.deepEqual(summary.remounted, ['live'], 'a remounted summary does not replay its entrance');
   assert.deepEqual(summary.labelUpdates, [
-    { target: 'label', duration: 320, path: ['translateY(6px)', 'translateY(0)'] },
-    { target: 'shimmer', duration: 320, path: ['translateY(6px)', 'translateY(0)'] },
-  ], 'summary text and shimmer rise together at the slower pace');
+    { duration: 320, path: ['translateY(6px)', 'translateY(0)'] },
+  ], 'summary text still rises at the slower pace');
+  assert.equal(summary.pluginShimmerBetweenCommands, false, 'the plugin does not add a shimmer between commands');
   assert.deepEqual(summary.afterDisabled, ['live'], 'disabled timeline motion does not replay when re-enabled');
   assert.deepEqual(summary.withRowEntrance, ['live', 'row'], 'the row entrance owns motion when both arrive together');
-  const occlusion = await summaryPage.evaluate(async () => {
-    const chat = document.querySelector('[data-testid="agent-chat-scroll"]');
-    const [coveredLabel, uncoveredLabel] = Array.from(chat.querySelectorAll('[data-summary]'))
-      .slice(0, 2).map(tool => tool.querySelector('span + div'));
-    const hasShimmer = label => Boolean(label.querySelector('[data-native-polish-shimmer-overlay]'));
-    for (const label of [coveredLabel, uncoveredLabel]) {
-      label.firstElementChild.style.setProperty('--paseo-shimmer', '1');
-    }
-    chat.setAttribute('aria-modal', 'true');
-    const descendant = document.createElement('span');
-    descendant.setAttribute('aria-modal', 'true');
-    descendant.style.cssText = 'display:inline-block;width:30px;height:12px';
-    uncoveredLabel.appendChild(descendant);
-    const sheet = document.createElement('div');
-    const bounds = coveredLabel.getBoundingClientRect();
-    sheet.style.cssText = `position:fixed;top:${bounds.top}px;left:${bounds.left}px;width:20px;height:12px`;
-    sheet.innerHTML = '<div><button data-testid="tool-call-sheet-close" style="width:10px;height:10px;padding:0"></button></div>';
-    const originalQuery = document.body.querySelectorAll;
-    let sheetScans = 0;
-    document.body.querySelectorAll = function(selector) {
-      if (selector.includes('[data-testid="tool-call-sheet-close"]')) sheetScans++;
-      return originalQuery.call(this, selector);
+  const shimmer = await summaryPage.evaluate(async () => {
+    const group = document.querySelector('[data-summary="new-row-group"]');
+    const label = group.querySelector('span + div > span');
+    label.classList.add('host-shimmer');
+    label.style.setProperty('--paseo-shimmer', '1');
+    label.parentElement.appendChild(document.createElement('span'));
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const result = {
+      opacity: getComputedStyle(label).opacity,
+      animations: label.getAnimations().map(animation => animation.animationName),
+      pluginOverlay: Boolean(group.querySelector('[data-native-polish-shimmer-overlay]')),
     };
-    try {
-      chat.appendChild(sheet);
-      await Promise.resolve();
-      return { covered: hasShimmer(coveredLabel), uncovered: hasShimmer(uncoveredLabel), sheetScans };
-    } finally {
-      delete document.body.querySelectorAll;
-      window.disposeMotion();
-    }
+    window.disposeMotion();
+    return result;
   });
-  assert.deepEqual(occlusion, { covered: false, uncovered: true, sheetScans: 1 },
-    'the tool update scans sheets once and excludes ancestor and descendant surfaces');
+  assert.deepEqual(shimmer, { opacity: '1', animations: ['host-tool-shimmer'], pluginOverlay: false },
+    'Paseo’s shimmer stays visible and runs on its own');
   await summaryPage.close();
 
   for (const { wrappedHeader, badge, nested, omitAria, displayContents } of [

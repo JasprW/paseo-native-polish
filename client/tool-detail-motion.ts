@@ -25,73 +25,15 @@ export interface ToolDetailHeightTransition {
   styles: Record<string, string>;
 }
 
-export const TOOL_SHIMMER_PEAK_WIDTH_PX = 80;
-export const TOOL_SHIMMER_TRACK_START_PX = -TOOL_SHIMMER_PEAK_WIDTH_PX;
-export const TOOL_SHIMMER_TRACK_END_PX = 440;
-export const TOOL_SHIMMER_DURATION_MS = 1750;
-
-export interface ToolDetailShimmerState {
-  delayMs: number;
-  offsetX: number;
-  startPx: number;
-  endPx: number;
-  durationMs: number;
-  peakWidthPx: number;
-}
-
-export function toolDetailShimmerStyle(input: {
-  offsetX: number;
-  now: number;
-  trackEndPx?: number;
-  previous?: ToolDetailShimmerState;
-}): ToolDetailShimmerState {
-  const rawOffset = Number.isFinite(input.offsetX) ? Math.max(0, input.offsetX) : 0;
-  const offsetX =
-    input.previous && Math.abs(rawOffset - input.previous.offsetX) < 1
-      ? input.previous.offsetX
-      : Math.round(rawOffset);
-  const previousTrackEnd = input.previous
-    ? input.previous.endPx + input.previous.offsetX
-    : undefined;
-  const measuredTrackEnd = input.trackEndPx;
-  const rawTrackEnd =
-    typeof measuredTrackEnd === "number" && Number.isFinite(measuredTrackEnd)
-      ? Math.max(TOOL_SHIMMER_TRACK_END_PX, measuredTrackEnd)
-      : TOOL_SHIMMER_TRACK_END_PX;
-  const roundedTrackEnd = Math.round(rawTrackEnd);
-  const trackEndPx =
-    previousTrackEnd === undefined
-      ? roundedTrackEnd
-      : Math.abs(roundedTrackEnd - previousTrackEnd) < 1
-        ? previousTrackEnd
-        : Math.max(previousTrackEnd, roundedTrackEnd);
-  const phaseMs =
-    ((Math.round(input.now) % TOOL_SHIMMER_DURATION_MS) + TOOL_SHIMMER_DURATION_MS) %
-    TOOL_SHIMMER_DURATION_MS;
-  const delayMs = input.previous ? input.previous.delayMs : phaseMs === 0 ? 0 : -phaseMs;
-  return {
-    delayMs,
-    offsetX,
-    startPx: TOOL_SHIMMER_TRACK_START_PX - offsetX,
-    endPx: trackEndPx - offsetX,
-    durationMs: TOOL_SHIMMER_DURATION_MS,
-    peakWidthPx: TOOL_SHIMMER_PEAK_WIDTH_PX,
-  };
-}
-
 export const TOOL_LABEL_UPDATE_DURATION_MS = 150;
 export const TOOL_LABEL_TEXT_UPDATE_DURATION_MS = 320;
 export const TOOL_LABEL_UPDATE_FRAMES: ToolDetailTextFrame[] = [
   { opacity: 0, transform: "translateY(4px)" },
   { opacity: 1, transform: "translateY(0)" },
 ];
-export const TOOL_LABEL_SHIMMER_UPDATE_FRAMES: ToolDetailTextFrame[] = [
-  { transform: "translateY(6px)" },
-  { transform: "translateY(0)" },
-];
 export const TOOL_LABEL_TEXT_UPDATE_FRAMES: ToolDetailTextFrame[] = [
-  { ...TOOL_LABEL_SHIMMER_UPDATE_FRAMES[0], opacity: 0 },
-  { ...TOOL_LABEL_SHIMMER_UPDATE_FRAMES[1], opacity: 1 },
+  { opacity: 0, transform: "translateY(6px)" },
+  { opacity: 1, transform: "translateY(0)" },
 ];
 
 export interface ToolLabelState {
@@ -103,7 +45,6 @@ export interface ToolLabelUpdatePlan {
   animatePrimary: boolean;
   animateSecondary: boolean;
   frames: ToolDetailTextFrame[];
-  shimmerFrames: ToolDetailTextFrame[];
   durationMs: number;
 }
 
@@ -119,26 +60,8 @@ export function toolLabelUpdateTransition(
     animatePrimary,
     animateSecondary,
     frames: TOOL_LABEL_TEXT_UPDATE_FRAMES,
-    shimmerFrames: TOOL_LABEL_SHIMMER_UPDATE_FRAMES,
     durationMs: TOOL_LABEL_TEXT_UPDATE_DURATION_MS,
   };
-}
-
-export function shouldKeepToolShimmerActive(input: {
-  hasHostShimmer: boolean;
-  hasPlaceholder: boolean;
-  isToolGroup: boolean;
-  isTopLevelTool: boolean;
-  isTurnRunning: boolean;
-  isLastTimelineItem: boolean;
-}): boolean {
-  if (input.hasHostShimmer || input.hasPlaceholder) return true;
-  return (
-    input.isToolGroup &&
-    input.isTopLevelTool &&
-    input.isTurnRunning &&
-    input.isLastTimelineItem
-  );
 }
 
 export function findEnteringToolGroupItems<T>(
@@ -524,25 +447,6 @@ function subtractOccludingRect(box: InternalBox, occluder: ToolDetailRevealRect)
     }
   }
   return slices.filter((slice) => slice.right - slice.left > 0.5 && slice.bottom - slice.top > 0.5);
-}
-
-export function isRectOccluded(
-  target: ToolDetailRevealRect | null | undefined,
-  occludingRects: readonly (ToolDetailRevealRect | null | undefined)[],
-): boolean {
-  if (!isValidRect(target)) return false;
-  for (const occluder of occludingRects) {
-    if (!isValidRect(occluder)) continue;
-    if (
-      occluder.left < target.right &&
-      occluder.right > target.left &&
-      occluder.top < target.bottom &&
-      occluder.bottom > target.top
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function resolveToolDetailRevealBoxes(input: {

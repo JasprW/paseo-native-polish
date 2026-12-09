@@ -22,19 +22,11 @@ import { isChangeTreeRowTestId, treeMotionOwners, treeRowTranslation, treeRowsAf
 import {
   TOOL_LABEL_UPDATE_DURATION_MS,
   TOOL_LABEL_UPDATE_FRAMES,
-  TOOL_SHIMMER_DURATION_MS,
-  TOOL_SHIMMER_PEAK_WIDTH_PX,
-  TOOL_SHIMMER_TRACK_END_PX,
-  TOOL_SHIMMER_TRACK_START_PX,
   findEnteringToolGroupItems,
-  isRectOccluded,
   resolveToolDetailRevealBoxes,
-  shouldKeepToolShimmerActive,
   toolDetailHeightTransition,
-  toolDetailShimmerStyle,
   toolDetailTextTransition,
   toolLabelUpdateTransition,
-  type ToolDetailShimmerState,
   type ToolLabelState,
 } from "./tool-detail-motion";
 import { messageEntranceMotion, shouldQueueMessageEntrance } from "./message-entry-motion";
@@ -258,13 +250,10 @@ const TAB_ROW = '[data-testid="workspace-tabs-scroll"]';
 // Tooltips are transient hover affordances. Giving their text an entrance and
 // a cloned exit makes it flash both when the pointer arrives and when it goes.
 const FLOATING = '[data-menu-surface="true"], [role="dialog"]';
-const MODAL_OCCLUDER =
+const OVERLAY_OCCLUDER =
   '[role="dialog"], [aria-modal="true"], [data-menu-surface="true"], ' +
   '[data-testid="tool-call-group-sheet"], [data-testid="composer-fullscreen"], ' +
-  '[data-testid="composer-autocomplete-popover"]';
-const OVERLAY_OCCLUDER =
-  MODAL_OCCLUDER +
-  ', [role="tooltip"], [data-testid="scroll-to-bottom-button"], ' +
+  '[data-testid="composer-autocomplete-popover"], [role="tooltip"], [data-testid="scroll-to-bottom-button"], ' +
   '[data-testid="composer-diff-stat-pill"], [data-testid="composer-import-agent-pill"], ' +
   '[data-testid="composer-parent-agent-pill"]';
 const CHAT = '[data-testid="agent-chat-scroll"]';
@@ -576,7 +565,7 @@ function captureTree(target: Element): Tree | null {
 }
 
 // Keep in step with package.json. leaseMotion uses it to pick which bundle owns the window.
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 
 export function installMotion(): () => void {
   if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof window === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
@@ -710,13 +699,10 @@ function installWebMotion(): () => void {
     }
     return boxes;
   }
-  function occluderRectsFor(target: Element, occluders: ReadonlyMap<Element, Rect>, includeDescendants: boolean): Rect[] {
+  function occluderRectsFor(target: Element, occluders: ReadonlyMap<Element, Rect>): Rect[] {
     const boxes: Rect[] = [];
     for (const [el, box] of occluders) {
       if (el === target || (el.contains?.(target) ?? hasAncestor(target, [el]))) continue;
-      // Labels ignore their own child surfaces. Text reveals also clip against
-      // overlays within their owner, such as tooltips over freshly added text.
-      if (!includeDescendants && (target.contains?.(el) ?? hasAncestor(el, [target]))) continue;
       boxes.push(box);
     }
     return boxes;
@@ -1129,7 +1115,6 @@ function installWebMotion(): () => void {
   let paneTransitionUntil = 0;
   let fileIcons = new Map<Element, string>();
   let toolIcons = new Map<Element, string>();
-  let toolShimmers = new Map<Element, ToolDetailShimmerState>();
   let toolLabels = new Map<Element, ToolLabelState>();
   let toolGroupItems = new Map<Element, Set<Element>>();
   const seenToolSummaries = new WeakMap<Element, { contextKey: string; rows: Set<string> }>();
@@ -1250,61 +1235,9 @@ function installWebMotion(): () => void {
     body[data-native-polish-motion="true"] ${CHAT_TIMELINE} {
       will-change: transform;
     }
-    @keyframes paseo-toolcall-shimmer {
-      0% { background-position: var(--paseo-shimmer-start, -200px) 0; }
-      100% { background-position: var(--paseo-shimmer-end, 200px) 0; }
-    }
     body[data-native-polish-timeline="true"] [data-native-polish-tool-label] {
       width: auto !important;
       overflow: visible !important;
-    }
-    body[data-native-polish-timeline="true"] [data-native-polish-shimmer-parent] {
-      position: relative !important;
-      overflow: hidden !important;
-      isolation: isolate;
-      z-index: 0;
-    }
-    body[data-native-polish-timeline="true"] :is(${TOOL}) [style*="--paseo-shimmer"] {
-      opacity: 0 !important;
-    }
-    [data-native-polish-shimmer-overlay] {
-      display: none;
-    }
-    body[data-native-polish-timeline="true"] [data-native-polish-shimmer-overlay] {
-      position: absolute;
-      inset: 0;
-      z-index: 1;
-      display: flex;
-      flex-direction: row;
-      align-items: center;
-      overflow: hidden;
-      pointer-events: none;
-    }
-    body[data-native-polish-timeline="true"] [data-native-polish-shimmer-text] {
-      color: transparent !important;
-      -webkit-text-fill-color: transparent !important;
-      background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.45) 24%, #ffffff 40%, #ffffff 60%, rgba(255, 255, 255, 0.45) 76%, rgba(255, 255, 255, 0) 100%) !important;
-      background-size: ${TOOL_SHIMMER_PEAK_WIDTH_PX}px 100% !important;
-      background-repeat: no-repeat !important;
-      background-clip: text !important;
-      -webkit-background-clip: text !important;
-      white-space: nowrap !important;
-      animation-name: paseo-toolcall-shimmer !important;
-      animation-duration: ${TOOL_SHIMMER_DURATION_MS}ms !important;
-      animation-timing-function: linear !important;
-      animation-iteration-count: infinite !important;
-      animation-delay: var(--native-polish-shimmer-delay, 0ms) !important;
-      --paseo-shimmer-start: var(--native-polish-shimmer-start, ${TOOL_SHIMMER_TRACK_START_PX}px) !important;
-      --paseo-shimmer-end: var(--native-polish-shimmer-end, ${TOOL_SHIMMER_TRACK_END_PX}px) !important;
-    }
-    body[data-native-polish-timeline="true"] [data-native-polish-shimmer-text="primary"] {
-      flex-shrink: 0;
-    }
-    body[data-native-polish-timeline="true"] [data-native-polish-shimmer-text="secondary"] {
-      flex-shrink: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
     /* A transformed assistant is temporarily a plugin stream item, so core
        assigns the default 16px inter-item gap. Offset only that difference;
@@ -1364,7 +1297,6 @@ function installWebMotion(): () => void {
   function releaseRowClip(from: Element, row: Element): () => void {
     const restores: (() => void)[] = [];
     for (let at: Element | null = from; at && at !== row; at = at.parentElement) {
-      if (at.getAttribute('data-native-polish-shimmer-parent') !== null || at.getAttribute('data-native-polish-shimmer-overlay') !== null) continue;
       const style = window.getComputedStyle(at);
       const clipped = /^(hidden|clip)$/.test(style.getPropertyValue('overflow-y') || style.getPropertyValue('overflow'));
       if (clipped || at.style.getPropertyValue('height')) restores.push(temporaryStyles(at, { overflow: 'visible', height: 'auto', 'max-height': 'none' }));
@@ -2043,51 +1975,7 @@ function installWebMotion(): () => void {
     }
     fileIcons = updateIcons(slots, fileIcons, allow);
   }
-  function deepestTextElement(el: Element): Element {
-    let current = el;
-    while (current.children.length > 0) {
-      const next = Array.from(current.children).find((child) => (child.textContent ?? '').length > 0);
-      if (!next) break;
-      current = next;
-    }
-    return current;
-  }
-  function syncShimmerTypography(target: Element, source: Element | null, marginSource?: Element | null) {
-    if (!source) return;
-    const computed = window.getComputedStyle(deepestTextElement(source));
-    for (const prop of ['font-family', 'font-size', 'font-weight', 'line-height', 'letter-spacing'] as const) {
-      const val = computed.getPropertyValue(prop);
-      if (val && target.style.getPropertyValue(prop) !== val) target.style.setProperty(prop, val);
-    }
-    if (marginSource) {
-      const marginLeft = window.getComputedStyle(marginSource).getPropertyValue('margin-left');
-      if (marginLeft && target.style.getPropertyValue('margin-left') !== marginLeft) {
-        target.style.setProperty('margin-left', marginLeft);
-      }
-    }
-  }
-  function applyShimmerVars(
-    shimmer: Element,
-    offsetX: number,
-    now: number,
-    nextShimmers: Map<Element, ToolDetailShimmerState>,
-    trackEndPx: number,
-  ) {
-    const previous = toolShimmers.get(shimmer);
-    const next = toolDetailShimmerStyle({ offsetX, now, previous, trackEndPx });
-    nextShimmers.set(shimmer, next);
-    if (!previous || previous.delayMs !== next.delayMs) {
-      shimmer.style.setProperty('--native-polish-shimmer-delay', `${next.delayMs}ms`);
-    }
-    if (!previous || previous.startPx !== next.startPx) {
-      shimmer.style.setProperty('--native-polish-shimmer-start', `${next.startPx}px`);
-    }
-    if (!previous || previous.endPx !== next.endPx) {
-      shimmer.style.setProperty('--native-polish-shimmer-end', `${next.endPx}px`);
-    }
-  }
   function updateToolStates(allow: boolean) {
-    const nextShimmers = new Map<Element, ToolDetailShimmerState>();
     const nextLabels = new Map<Element, ToolLabelState>();
     const nextGroupItems = new Map<Element, Set<Element>>();
     const chatTailState = new Map<Element, { isTurnRunning: boolean; lastRow: Element | null; lastStreamItem: Element | null }>();
@@ -2108,14 +1996,13 @@ function installWebMotion(): () => void {
     const slots: Element[] = [];
     const hydratingSlots = new Set<Element>();
     const now = Date.now();
-    let modalOccluders: Map<Element, Rect> | undefined;
     for (const tool of live(TOOL).slice(-80)) {
       const header = firstBoxChild(tool);
       if (!header) continue;
       const row = firstBoxChild(header);
       const labelRow = row ? Array.from(row.children)[1] : null;
       const labelChildren = labelRow ? Array.from(labelRow.children) : [];
-      const primary = labelChildren.find((child) => !child.matches('[data-native-polish-shimmer-overlay]')) ?? null;
+      const primary = labelChildren[0] ?? null;
       if (primary) decorate(primary, 'data-native-polish-tool-label');
       const toolChat = tool.closest(CHAT);
       const toolChatState = toolChat ? chats.get(toolChat) : undefined;
@@ -2128,7 +2015,7 @@ function installWebMotion(): () => void {
       if (labelRow) {
         const secondary = labelChildren.find((child) =>
           child !== primary
-          && !child.matches('[role="button"],button,[data-testid="tool-call-summary-placeholder"],[data-native-polish-shimmer-overlay]')
+          && !child.matches('[role="button"],button,[data-testid="tool-call-summary-placeholder"]')
           && window.getComputedStyle(child).getPropertyValue('position') !== 'absolute'
         ) ?? null;
         const isTopLevelTool = !tool.parentElement?.closest(TOOL);
@@ -2166,84 +2053,13 @@ function installWebMotion(): () => void {
           );
           if (summaryEntering) animate(tool, TOOL_LABEL_UPDATE_FRAMES, undefined, 0, TOOL_LABEL_UPDATE_DURATION_MS);
         }
-        const hasHostShimmer = all(header, '[style*="--paseo-shimmer"]').length > 0;
-        const hasPlaceholder = Boolean(header.querySelector('[data-testid="tool-call-summary-placeholder"]'));
-        const shouldShimmer =
-          canAnimate()
-          && !toolChatHydrating
-          && getPreferences().timeline
-          && Boolean(current.primary)
-          && shouldKeepToolShimmerActive({
-            hasHostShimmer,
-            hasPlaceholder,
-            isToolGroup,
-            isTopLevelTool,
-            isTurnRunning: Boolean(tail?.isTurnRunning),
-            isLastTimelineItem,
-          })
-          && !isRectOccluded(
-            rect(labelRow),
-            occluderRectsFor(labelRow, modalOccluders ??= collectVisibleOccluders(MODAL_OCCLUDER), false),
-          );
-        let overlay = labelRow.querySelector('[data-native-polish-shimmer-overlay]');
-        let primaryShimmer: Element | null = null;
-        let secondaryShimmer: Element | null = null;
-        if (shouldShimmer) {
-          decorate(labelRow, 'data-native-polish-shimmer-parent');
-          if (!overlay) {
-            overlay = document.createElement('div');
-            overlay.setAttribute('data-native-polish-shimmer-overlay', 'true');
-            overlay.setAttribute('aria-hidden', 'true');
-            const pSpan = document.createElement('span');
-            pSpan.setAttribute('data-native-polish-shimmer-text', 'primary');
-            const sSpan = document.createElement('span');
-            sSpan.setAttribute('data-native-polish-shimmer-text', 'secondary');
-            overlay.appendChild(pSpan);
-            overlay.appendChild(sSpan);
-            labelRow.appendChild(overlay);
-            const createdOverlay = overlay;
-            decorations.set(createdOverlay, () => createdOverlay.remove());
-          }
-          primaryShimmer = overlay.children[0] ?? null;
-          secondaryShimmer = overlay.children[1] ?? null;
-          const openFileBtn = labelRow.querySelector('[data-testid="tool-call-open-file"]');
-          const padRightPx = openFileBtn ? Math.round(rect(openFileBtn).width + 4) : 0;
-          const padRight = `${padRightPx}px`;
-          if (overlay.style.getPropertyValue('padding-right') !== padRight) {
-            overlay.style.setProperty('padding-right', padRight);
-          }
-          const trackEndPx = Math.max(0, Math.round(rect(labelRow).width - padRightPx));
-          if (primaryShimmer) {
-            syncShimmerTypography(primaryShimmer, primary);
-            if (primaryShimmer.textContent !== current.primary) primaryShimmer.textContent = current.primary;
-            applyShimmerVars(primaryShimmer, 0, now, nextShimmers, trackEndPx);
-          }
-          if (secondaryShimmer) {
-            syncShimmerTypography(secondaryShimmer, secondary ?? primary, secondary);
-            if (secondaryShimmer.textContent !== current.secondary) secondaryShimmer.textContent = current.secondary;
-            const offsetX =
-              secondary && current.secondary
-                ? Math.max(0, rect(secondary).left - rect(labelRow).left)
-                : 0;
-            applyShimmerVars(secondaryShimmer, offsetX, now, nextShimmers, trackEndPx);
-          }
-        } else if (overlay) {
-          for (const child of Array.from(overlay.children)) active.get(child)?.();
-          active.get(overlay)?.();
-          overlay.remove();
-          decorations.delete(overlay);
-          labelRow.removeAttribute('data-native-polish-shimmer-parent');
-          decorations.delete(labelRow);
-        }
         if (allow && !summaryEntering && !toolChatHydrating && getPreferences().timeline) {
           const transition = toolLabelUpdateTransition(toolLabels.get(labelKey), current);
           if (transition?.animatePrimary && primary) {
             animate(primary, transition.frames, undefined, 0, transition.durationMs);
-            if (primaryShimmer) animate(primaryShimmer, transition.shimmerFrames, undefined, 0, transition.durationMs);
           }
           if (transition?.animateSecondary && secondary) {
             animate(secondary, transition.frames, undefined, 0, transition.durationMs);
-            if (secondaryShimmer) animate(secondaryShimmer, transition.shimmerFrames, undefined, 0, transition.durationMs);
           }
         }
         if (isToolGroup) {
@@ -2271,7 +2087,6 @@ function installWebMotion(): () => void {
       }
     }
     toolIcons = updateIcons(slots, toolIcons, allow, (slot) => !hydratingSlots.has(slot));
-    toolShimmers = nextShimmers;
     toolLabels = nextLabels;
     toolGroupItems = nextGroupItems;
   }
@@ -2542,7 +2357,7 @@ function installWebMotion(): () => void {
     const slice = textSliceRange(reveal.owner, reveal.startOffset, reveal.endOffset);
     if (!slice) return false;
     const clipBounds = reveal.clipBoxes.filter(el => el.isConnected).map(rect);
-    const occludingRects = occluderRectsFor(reveal.owner, collectVisibleOccluders(OVERLAY_OCCLUDER), true);
+    const occludingRects = occluderRectsFor(reveal.owner, collectVisibleOccluders(OVERLAY_OCCLUDER));
     const rawBoxes = Array.from(slice.range.getClientRects()).filter(box => box.width > 0 && box.height > 0);
     const boxes = resolveToolDetailRevealBoxes({
       glyphBoxes: rawBoxes,
@@ -2632,7 +2447,7 @@ function installWebMotion(): () => void {
     for (const tool of live(TOOL).slice(-80)) {
       if (tool.matches('[data-testid="tool-call-group"]')) continue;
       const header = firstBoxChild(tool);
-      const isStreaming = Boolean(header && all(header, '[style*="--paseo-shimmer"],[data-native-polish-shimmer-overlay]').length > 0);
+      const isStreaming = Boolean(header?.querySelector('[style*="--paseo-shimmer"]'));
       for (const detail of Array.from(tool.children).slice(1)) {
         if (detail.matches(TOOL) || detail.querySelector(TOOL)) continue;
         targets.push({
@@ -4221,7 +4036,7 @@ function installWebMotion(): () => void {
       const structural = record.type === 'childList';
       const textual = record.type === 'characterData';
       if (structural || textual) syncTitleRevealFromMutation(record, target);
-      if (!target || target.closest('[data-native-polish-ghost],[data-native-polish-peek-trigger],[data-native-polish-reveal],[data-native-polish-shimmer-overlay]')) continue;
+      if (!target || target.closest('[data-native-polish-ghost],[data-native-polish-peek-trigger],[data-native-polish-reveal]')) continue;
       // Discover an editor's scroll surface when CodeMirror mounts into its
       // host. Token, selection and caret updates remain excluded from scans.
       if (target.closest(EDITING)) {
@@ -4230,7 +4045,7 @@ function installWebMotion(): () => void {
       }
       if (structural) {
         const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
-        if (nodes.length && nodes.every(node => node.nodeType === 1 && (node.getAttribute('data-native-polish-ghost') !== null || node.getAttribute('data-native-polish-peek-trigger') !== null || node.getAttribute('data-native-polish-shimmer-overlay') !== null))) continue;
+        if (nodes.length && nodes.every(node => node.nodeType === 1 && (node.getAttribute('data-native-polish-ghost') !== null || node.getAttribute('data-native-polish-peek-trigger') !== null))) continue;
         if (updateShortcutBadges(record, target)) continue;
         if (updateOutlineRails(record, target)) continue;
       } else if (refreshOutlineRailFromMutation(target, record)) {
@@ -4492,7 +4307,7 @@ function installWebMotion(): () => void {
     }
     hydrationTimers.clear();
     visibleChats.clear();
-    fileIcons.clear(); toolIcons.clear(); toolShimmers.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
+    fileIcons.clear(); toolIcons.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
     workspaceMeta.clear(); workspaceTitleBaseline.clear(); removeTitleCovers(); titleReveals.clear(); titleRevealKeys.clear();
   }
   function resumeMotion() {
@@ -4597,7 +4412,7 @@ function installWebMotion(): () => void {
     }
     hydrationTimers.clear();
     visibleChats.clear();
-    workspaceLists.clear(); tabRows.clear(); floating.clear(); paneBaseline.clear(); fileIcons.clear(); toolIcons.clear(); toolShimmers.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
+    workspaceLists.clear(); tabRows.clear(); floating.clear(); paneBaseline.clear(); fileIcons.clear(); toolIcons.clear(); toolLabels.clear(); toolGroupItems.clear(); toolDetailText.clear(); toolDetailReveals.clear(); agentStates.clear();
     workspaceMeta.clear(); workspaceTitleBaseline.clear(); removeTitleCovers(); titleReveals.clear(); titleRevealKeys.clear(); shortcutBadges.clear(); outlineRails.clear();
     pending = null; treeTarget = null; stopAll(); stopOutlineRails();
   };
