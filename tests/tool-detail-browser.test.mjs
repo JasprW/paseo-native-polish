@@ -416,6 +416,11 @@ try {
     window.setRevealPreferences = values => setPreferences({ ...getPreferences(), ...values });
   ` });
   await revealPage.waitForFunction(() => typeof window.disposeMotion === 'function');
+  await revealPage.evaluate(async () => {
+    Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+    window.dispatchEvent(new Event('blur'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
   const reveal = await revealPage.evaluate(async () => {
     const host = document.getElementById('stream');
     const thinking = document.getElementById('thinking');
@@ -465,6 +470,15 @@ try {
       switches.push([roots().length > 0, roots(thinking).length > 0]);
     }
     window.setRevealPreferences({ messages: true, timeline: true });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    host.append(' hidden words');
+    await frame(); await frame();
+    if (roots().length) throw new Error('Hidden text animated');
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await frame(); await frame();
+    if (roots().length) throw new Error('Replayed hidden text on return');
     host.append(' golf');
     for (let i = 0; i < 10 && roots().length < 1; i++) await frame();
     host.append(' hotel');

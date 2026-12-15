@@ -576,7 +576,7 @@ function captureTree(target: Element): Tree | null {
 }
 
 // Keep in step with package.json. leaseMotion uses it to pick which bundle owns the window.
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 
 export function installMotion(): () => void {
   if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof window === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
@@ -609,7 +609,7 @@ function installWebMotion(): () => void {
   let quietUntil = 0;
   let workspaceQuietUntil = 0;
   let pointerOrigin: { x: number; y: number } | null = null;
-  let suspended = document.hidden || !document.hasFocus();
+  let suspended = document.hidden;
   let composing = false;
   const panelExits = new Set<Element>();
   const panelEntries = new Map<Element, PanelSnapshot>();
@@ -4496,9 +4496,9 @@ function installWebMotion(): () => void {
     workspaceMeta.clear(); workspaceTitleBaseline.clear(); removeTitleCovers(); titleReveals.clear(); titleRevealKeys.clear();
   }
   function resumeMotion() {
-    if (disposed || document.hidden || !document.hasFocus()) return;
+    if (disposed || document.hidden || !suspended) return;
     suspended = false; updateMotionFlags();
-    // Rebase synchronously and once more after host focus handling so changes
+    // Rebase synchronously and once more after host visibility handling so changes
     // received in background appear immediately and never replay stale motion.
     window.cancelAnimationFrame(passiveFrame); dirty.clear();
     refreshAmbient(false);
@@ -4512,7 +4512,13 @@ function installWebMotion(): () => void {
     // the document's focus chain still belongs to this app window.
     blurTimer = window.setTimeout(() => {
       blurTimer = 0;
-      if (document.hidden || !document.hasFocus()) pauseMotion();
+      if (document.hidden) pauseMotion();
+      else if (!document.hasFocus()) {
+        // Input can end in another window while streaming remains visible.
+        composing = false;
+        clearCapture();
+        elastic.reset();
+      }
     }, 0);
   };
   const onWindowFocus: Listener = () => { window.clearTimeout(blurTimer); blurTimer = 0; resumeMotion(); };
