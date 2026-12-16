@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 · 2026-12-15
+
+- Keep streaming text fades and other motion playing while Paseo is visible so you can follow replies while working in another window.
+
 ## 0.5.2 · 2026-12-03
 
 - Restore edge previews on Paseo 0.18 when the collapsed left sidebar has no resize handle. Keep the Explorer titlebar toggle clickable and its neighboring header actions in place.
