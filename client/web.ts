@@ -55,6 +55,7 @@ interface Style {
   setProperty(key: string, value: string, priority?: string): void;
   removeProperty(key: string): void;
 }
+interface CssRule { cssText: string; selectorText?: string; cssRules?: ArrayLike<CssRule> }
 interface Animation {
   cancel(): void; finished: Promise<unknown>;
   /** CSS animations only. */
@@ -71,6 +72,7 @@ interface TextRange {
 interface Element {
   nodeType: number; parentElement: Element | null; nextElementSibling: Element | null; children: ArrayLike<Element>;
   style: Style; isConnected: boolean; textContent: string | null;
+  sheet?: { cssRules: ArrayLike<CssRule> } | null;
   complete?: boolean;
   scrollTop: number; scrollLeft: number; scrollHeight: number; clientWidth: number; clientHeight: number;
   clientLeft: number; clientTop: number;
@@ -269,6 +271,11 @@ const OVERLAY_OCCLUDER =
   '[data-testid="composer-parent-agent-pill"]';
 const CHAT = '[data-testid="agent-chat-scroll"]';
 const HISTORY_ROW = '[data-history-row-id]';
+const SWITCH_NOTICE = '[data-testid="provider-switch-marker"]';
+const SWITCH_TOGGLE = '[data-testid="provider-switch-marker-toggle"]';
+const SWITCH_DETAILS = '[data-testid="provider-switch-marker-details"]';
+const STAGED_SWITCH_BANNER = '[data-testid="staged-provider-switch-banner"]';
+const PENDING_SWITCH_PREFIX = 'provider_switch:pending:';
 const CHAT_IMAGE_CONTENT = '[data-testid="native-polish-streaming-assistant"], [data-testid="assistant-message"], [data-testid="user-message"], [data-testid="tool-call-badge"]';
 const OUTLINE_RAIL = `[data-testid="${OUTLINE_RAIL_TEST_ID}"]`;
 const OUTLINE_PREVIEW = `[data-testid="${OUTLINE_PREVIEW_TEST_ID}"]`;
@@ -469,9 +476,16 @@ function bubbleExpandedState(toggle: Element | null, preview: Element | null): b
   });
 }
 function disclosureChildren(el: Element): Element[] {
-  return Array.from(el.children).filter(child => !el.matches(TOOL) || child.getAttribute('data-native-polish-ghost') === null);
+  if (el.matches(SWITCH_NOTICE)) {
+    return Array.from(el.children).filter((child, index) => index === 0 || child.matches(SWITCH_DETAILS));
+  }
+  return Array.from(el.children).filter(child => child.getAttribute('data-native-polish-ghost') === null);
 }
 function disclosureFor(target: Element): Element | null {
+  const switchHeader = target.closest(SWITCH_TOGGLE)?.parentElement;
+  const switchNotice = switchHeader?.parentElement;
+  if (switchNotice?.matches(SWITCH_NOTICE) && switchNotice.children[0] === switchHeader &&
+      switchNotice.closest(CHAT)) return switchNotice;
   const tool = target.closest(TOOL);
   if (tool) {
     // Only the header toggles disclosure. Detail links, selection, file-open
@@ -532,7 +546,7 @@ function captureDisclosure(el: Element | null): Disclosure | null {
           ),
       };
     }),
-    css: el.matches(TOOL) ? document.querySelector(UNISTYLES_SHEET)?.textContent ?? '' : undefined,
+    css: el.matches(TOOL + ', ' + SWITCH_NOTICE) ? document.querySelector(UNISTYLES_SHEET)?.textContent ?? '' : undefined,
     toggle,
     expanded,
     isBubble,
@@ -576,7 +590,7 @@ function captureTree(target: Element): Tree | null {
 }
 
 // Keep in step with package.json. leaseMotion uses it to pick which bundle owns the window.
-const VERSION = '0.5.3';
+const VERSION = '0.5.4';
 
 export function installMotion(): () => void {
   if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof window === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
@@ -1015,13 +1029,13 @@ function installWebMotion(): () => void {
     }
 
     const finishChatHeight = beginChatHeightAnimation(before.chat ?? el.closest(CHAT), el);
-    const closingTool = el.matches(TOOL) && height < before.height;
+    const collapseInPlace = height < before.height && el.matches(TOOL + ', ' + SWITCH_NOTICE);
     const copies: Element[] = [];
     const sheets: Element[] = [];
-    const restorePosition = closingTool && window.getComputedStyle(el).getPropertyValue('position') === 'static'
+    const restorePosition = collapseInPlace && window.getComputedStyle(el).getPropertyValue('position') === 'static'
       ? temporaryStyles(el, { position: 'relative' })
       : () => {};
-    if (closingTool) {
+    if (collapseInPlace) {
       for (const detail of before.details) {
         if (detail.element.isConnected) continue;
         const copy = exitCopy(detail);
@@ -1054,7 +1068,7 @@ function installWebMotion(): () => void {
         if (before.children.includes(detail)) continue;
         animate(detail, [{ opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'translateY(0)' }]);
       }
-    } else if (!closingTool) for (const detail of before.details) if (!detail.element.isConnected) ghost(detail);
+    } else if (!collapseInPlace) for (const detail of before.details) if (!detail.element.isConnected) ghost(detail);
   }
   function animateTree(before: Tree, after: Tree | null) {
     if (!after || after.element !== before.element) return;
@@ -3242,6 +3256,8 @@ function installWebMotion(): () => void {
     }
     const chatHydrationUntil = new Map<Element, number>();
     const chatTextSignatures = new Map<Element, string>();
+    const localSwitchRows = new Map<Element, Element>();
+    const firstLiveUserTurns = new Set<Element>();
     const now = Date.now();
     for (const chat of activeChats) {
       const old = chats.get(chat);
@@ -3266,22 +3282,36 @@ function installWebMotion(): () => void {
         ),
       );
       const firstHistoryPopulation = Boolean(!old || (old.seen.size === 0 && rows.length > 0));
-      const isFirstLiveUserTurn = Boolean(
-        allow &&
-          firstHistoryPopulation &&
-          rows.length >= 1 &&
-          rows.length <= 2 &&
-          rows[0]?.querySelector(USER_MESSAGE) &&
-          !rows.some((row) => Boolean(row.querySelector('[data-testid="assistant-message"]'))),
-      );
-      const running = Boolean(chat.querySelector('[data-testid="turn-working-indicator"]'));
-      const liveTurn = running || Boolean(old?.running);
       const addedRowCount = old
         ? Array.from(currentRowIds).filter((id) => !old.rowIds.has(id)).length
         : currentRowIds.size;
       const removedRowCount = old
         ? Array.from(old.rowIds).filter((id) => !currentRowIds.has(id)).length
         : 0;
+      // Paseo inserts the optimistic notice directly before its submitted
+      // prompt, using the prompt's client ID in the notice ID. That pair is
+      // one local send even when the Working indicator has yet to mount.
+      const prompt = rows[rows.length - 1];
+      const switchRow = rows[rows.length - 2];
+      const promptId = prompt?.getAttribute('data-history-row-id');
+      const switchId = switchRow?.getAttribute('data-history-row-id');
+      const localSwitch = Boolean(old && wasVisibleLastPass && !conversationSwitched &&
+        addedRowCount === 2 && removedRowCount === 0 && promptId &&
+        switchId === PENDING_SWITCH_PREFIX + promptId &&
+        !old.seen.has(promptId) && !old.seen.has(switchId) &&
+        prompt.querySelector(USER_MESSAGE) && switchRow.querySelector(SWITCH_NOTICE));
+      if (localSwitch) localSwitchRows.set(chat, switchRow);
+      const isFirstLiveUserTurn = Boolean(
+        allow &&
+          firstHistoryPopulation &&
+          rows.length >= 1 &&
+          rows.length <= 2 &&
+          (localSwitch || rows[0]?.querySelector(USER_MESSAGE)) &&
+          !rows.some((row) => Boolean(row.querySelector('[data-testid="assistant-message"]'))),
+      );
+      if (isFirstLiveUserTurn) firstLiveUserTurns.add(chat);
+      const running = Boolean(chat.querySelector('[data-testid="turn-working-indicator"]'));
+      const liveTurn = running || Boolean(old?.running);
       const previousQuestion = chatQuestions.get(chat);
       const questionPresent = Boolean(chat.querySelector('[data-testid="question-form-card"]'));
       const submitUntil = previousQuestion?.contextKey === contextKey && !conversationSwitched && !contextChanged
@@ -3315,8 +3345,8 @@ function installWebMotion(): () => void {
           wasVisibleLastPass &&
           !conversationSwitched &&
           !contextChanged &&
-          now >= (old?.hydrationQuietUntil ?? 0) &&
-          (addedRowCount === 1 || (questionResolution && addedRowCount > 0)) &&
+          (now >= (old?.hydrationQuietUntil ?? 0) || isFirstLiveUserTurn) &&
+          (addedRowCount === 1 || localSwitch || (questionResolution && addedRowCount > 0)) &&
           (removedRowCount === 0 || questionResolution) &&
           rows.some((row) => {
             const id = row.getAttribute('data-history-row-id') ?? '';
@@ -3456,15 +3486,8 @@ function installWebMotion(): () => void {
         }
         seenUserMessages.add(sig);
       }
-      const firstHistoryPopulation = Boolean(!old || (old.seen.size === 0 && rows.length > 0));
-      const isFirstLiveUserTurn = Boolean(
-        allow &&
-          firstHistoryPopulation &&
-          rows.length >= 1 &&
-          rows.length <= 2 &&
-          rows[0]?.querySelector(USER_MESSAGE) &&
-          !rows.some((row) => Boolean(row.querySelector('[data-testid="assistant-message"]'))),
-      );
+      const isFirstLiveUserTurn = firstLiveUserTurns.has(chat);
+      const localSwitchRow = localSwitchRows.get(chat);
       const hydrationQuietUntil = chatHydrationUntil.get(chat) ?? old?.hydrationQuietUntil ?? 0;
       const suppressHydrationMotion = Date.now() < hydrationQuietUntil;
       const localQuestion = chatQuestions.get(chat);
@@ -3585,7 +3608,7 @@ function installWebMotion(): () => void {
         else if (shouldQueueMessageEntrance({
           hasPreviousChatState: Boolean(old) || isFirstLiveUserTurn,
           wasRunning: Boolean(old?.running),
-          running,
+          running: running || row === localSwitchRow,
           isUserMessage,
           suppressHydrationMotion: suppressRowHydrationMotion,
           isNew,
@@ -3885,6 +3908,62 @@ function installWebMotion(): () => void {
       if (!outlineRails.has(rail)) snapshotOutlineRail(rail, 0, 0, 1);
     }
   }
+  const composerTracks = new WeakMap<Element, { bottom: number; left: number; height: number }>();
+  function composerTrackOffset(track: Element): number {
+    if (!active.has(track)) return 0;
+    const translate = window.getComputedStyle(track).getPropertyValue('translate').trim().split(/\s+/);
+    const offset = Number.parseFloat(translate[1] ?? '0');
+    return Number.isFinite(offset) ? offset : 0;
+  }
+  function seedComposerTracks() {
+    for (const track of all(document.body, '[data-testid="composer-track-scroll"]').slice(0, 24)) {
+      if (!track.isConnected) continue;
+      const box = rect(track);
+      composerTracks.set(track, { bottom: box.bottom - composerTrackOffset(track), left: box.left, height: box.height });
+    }
+  }
+  function trackForComposer(composer: Element): { track: Element; surface: Element } | null {
+    let parent: Element | null = composer;
+    for (let depth = 0; parent && depth < 12; depth++, parent = parent.parentElement) {
+      const tracks = all(parent, '[data-testid="composer-track-scroll"]');
+      if (!tracks.length) continue;
+      // A shared pane boundary keeps one composer's commit from moving
+      // another pane's pills when several conversations are visible.
+      return tracks.length === 1 && all(parent, CHAT).length === 1 &&
+        all(parent, '[data-testid="message-input-root"]').length === 1
+        ? { track: tracks[0], surface: parent } : null;
+    }
+    return null;
+  }
+  function moveComposerTrack(composer: Element) {
+    const owner = trackForComposer(composer);
+    if (!owner || !owner.track.isConnected) return;
+    const { track, surface } = owner;
+    const previous = composerTracks.get(track);
+    const box = rect(track);
+    const offset = composerTrackOffset(track);
+    const bottom = box.bottom - offset;
+    composerTracks.set(track, { bottom, left: box.left, height: box.height });
+    if (!previous || previous.height < 1 || box.height < 1 || Math.abs(previous.left - box.left) > 1 ||
+        !canAnimate() || !getPreferences().messages) return;
+    const translate = window.getComputedStyle(track).getPropertyValue('translate');
+    if (!active.has(track) && translate && translate !== 'none') return;
+    const distance = previous.bottom - bottom + offset;
+    if (Math.abs(distance) < .5) return;
+    active.get(track)?.();
+    const restores: (() => void)[] = [];
+    for (let parent = track.parentElement; parent && parent !== surface; parent = parent.parentElement) {
+      const style = window.getComputedStyle(parent);
+      const overflow = style.getPropertyValue('overflow-y') || style.getPropertyValue('overflow');
+      if (!/^(hidden|clip)$/.test(overflow)) continue;
+      const bounds = rect(parent);
+      if (box.top - offset + distance < bounds.top || box.bottom - offset + distance > bounds.bottom) {
+        restores.push(temporaryStyles(parent, { overflow: 'visible' }));
+      }
+    }
+    animate(track, [{ translate: `0 ${distance}px` }, { translate: '0 0' }],
+      () => { for (const restore of restores) restore(); }, 0, duration(), EASING);
+  }
   function refreshAmbient(allow = canAnimate(), selected: ReadonlySet<Region> = new Set(regions)) {
     if (disposed || suspended) return;
     if (selected.has('elastic')) elastic.refresh();
@@ -3899,6 +3978,7 @@ function installWebMotion(): () => void {
     if (selected.has('messages')) { updateMessages(allow); seedOutlineRails(); }
     if (selected.has('tools')) updateToolStates(allow);
     if (selected.has('workspaces') || selected.has('tabs') || selected.has('panes')) schedulePanelBaseline();
+    if (!allow || selected.has('panes')) seedComposerTracks();
   }
   function scheduleAmbient(selected: Region[] = regions) {
     if (disposed || suspended) return;
@@ -4212,16 +4292,212 @@ function installWebMotion(): () => void {
       }
     });
   };
+  const seenSwitchBanners = new WeakSet(all(document.body, STAGED_SWITCH_BANNER));
+  const composerItemSnapshots = new WeakMap<Element, { shot: Snapshot; css: string; color: string; font: string; opacity: string }>();
+  const switchBannerExits = new Map<Element, () => void>();
+  function composerItemRules(item: Element): string {
+    const sheet = document.querySelector(UNISTYLES_SHEET);
+    if (sheet?.textContent) return sheet.textContent;
+    const names = new Set([item, ...all(item, '[class*="unistyles_"]')]
+      .flatMap(el => (el.getAttribute('class') ?? '').match(UNISTYLES_CLASS) ?? []));
+    const collect = (rules: ArrayLike<CssRule>): string => Array.from(rules).map(rule => {
+      const selectors = rule.selectorText?.match(UNISTYLES_CLASS) ?? [];
+      if (selectors.some(name => names.has(name))) return rule.cssText;
+      if (rule.cssRules) {
+        const nested = collect(rule.cssRules);
+        return nested ? `${rule.cssText.slice(0, rule.cssText.indexOf('{'))}{${nested}}` : '';
+      }
+      return '';
+    }).join('');
+    try { return sheet?.sheet ? collect(sheet.sheet.cssRules) : ''; }
+    catch { return ''; }
+  }
+  function snapshotComposerItem(item: Element) {
+    if (!visible(item)) return;
+    const style = window.getComputedStyle(item);
+    composerItemSnapshots.set(item, {
+      shot: snapshot(item),
+      css: composerItemRules(item),
+      color: style.getPropertyValue('color'),
+      font: style.getPropertyValue('font-family'),
+      opacity: style.getPropertyValue('opacity') || '1',
+    });
+  }
+  function exitComposerItem(node: Element, cleanupExit: () => void = () => {}): (() => void) | undefined {
+    const before = composerItemSnapshots.get(node);
+    composerItemSnapshots.delete(node);
+    active.get(node)?.();
+    if (!before || !canAnimate() || !getPreferences().messages) return;
+    const copy = exitCopy(before.shot);
+    const rules = restoreUnistyles(copy, before.css);
+    const box = before.shot.box;
+    for (const [key, value] of Object.entries({
+      position: 'fixed', left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`,
+      height: `${box.height}px`, margin: '0', 'box-sizing': 'border-box', 'pointer-events': 'none',
+      'z-index': '1', color: before.color, 'font-family': before.font, transform: 'none',
+    })) copy.style.setProperty(key, value, 'important');
+    copy.style.removeProperty('translate');
+    document.body.appendChild(copy);
+    ghosts.add(copy);
+    const cleanup = () => {
+      copy.remove(); ghosts.delete(copy); rules?.remove(); cleanupExit();
+    };
+    animate(copy, [{ opacity: before.opacity, translate: '0 0' }, { opacity: 0, translate: '0 14px' }],
+      cleanup, 0, duration(), 'cubic-bezier(0.4, 0, 1, 1)');
+    return active.get(copy);
+  }
+  function enterComposerItem(item: Element) {
+    if (!canAnimate() || !getPreferences().messages || !visible(item)) return;
+    animate(item, [{ opacity: 0, translate: '0 14px' }, { opacity: 1, translate: '0 0' }],
+      () => { if (item.isConnected) snapshotComposerItem(item); }, 0, duration(), CASCADE_EASING);
+  }
+  for (const banner of all(document.body, STAGED_SWITCH_BANNER)) snapshotComposerItem(banner);
+  function updateStagedSwitchBanners(record: Mutation, target: Element) {
+    let changed = false;
+    for (const node of Array.from(record.removedNodes)) {
+      if (node.nodeType !== 1 || !node.matches(STAGED_SWITCH_BANNER) || node.isConnected) continue;
+      if (!target.isConnected || !target.querySelector('[data-testid="message-input-root"]') ||
+          target.querySelector(STAGED_SWITCH_BANNER)) {
+        composerItemSnapshots.delete(node);
+        active.get(node)?.();
+        continue;
+      }
+      changed = true;
+      switchBannerExits.get(target)?.();
+      const stop = exitComposerItem(node, () => switchBannerExits.delete(target));
+      if (stop) switchBannerExits.set(target, stop);
+    }
+    for (const banner of Array.from(record.addedNodes)) {
+      if (banner.nodeType !== 1 || !banner.matches(STAGED_SWITCH_BANNER) || seenSwitchBanners.has(banner)) continue;
+      seenSwitchBanners.add(banner);
+      switchBannerExits.get(target)?.();
+      snapshotComposerItem(banner);
+      // A staged choice inserts the banner directly into the existing composer.
+      // Mounting a whole composer can restore a choice from another tab.
+      if (banner.parentElement !== target || !target.querySelector('[data-testid="message-input-root"]')) continue;
+      changed = true;
+      enterComposerItem(banner);
+    }
+    return changed;
+  }
+  const queueLists = new WeakMap<Element, Element>();
+  const seenQueueRows = new WeakSet<Element>();
+  function queueTrackForList(list: Element): Element | null {
+    if (!list.matches('[role="list"][aria-label]') ||
+        !all(list, '[role="listitem"]').some(row => row.parentElement === list && all(row, 'button').length >= 2)) return null;
+    // The queue list sits inside a scroll view and a frame, under the
+    // composer's rail. Other lists fail closed if this host layout changes.
+    const track = list.parentElement?.parentElement?.parentElement?.parentElement;
+    const parent = track?.parentElement;
+    if (track && parent?.parentElement?.getAttribute('data-chat-rail-lane') === 'true' &&
+        parent.querySelector('[data-testid="message-input-root"]') &&
+        !track.querySelector('[data-testid="message-input-root"]')) return track;
+    return null;
+  }
+  function queueRowVisible(row: Element, list: Element): boolean {
+    if (!visible(row)) return false;
+    const viewport = list.parentElement?.parentElement;
+    if (!viewport) return false;
+    const box = rect(row), clip = rect(viewport);
+    return box.bottom > clip.top && box.top < clip.bottom;
+  }
+  function rememberQueueList(list: Element, track: Element, enter: boolean) {
+    queueLists.set(list, track.parentElement!);
+    for (const row of all(list, '[role="listitem"]')) {
+      if (row.parentElement !== list) continue;
+      if (seenQueueRows.has(row)) {
+        if (!enter && queueRowVisible(row, list)) snapshotComposerItem(row);
+        continue;
+      }
+      seenQueueRows.add(row);
+      if (!queueRowVisible(row, list)) continue;
+      snapshotComposerItem(row);
+      if (enter) enterComposerItem(row);
+    }
+  }
+  function seedQueueLists() {
+    for (const list of all(document.body, '[data-chat-rail-lane="true"] [role="list"]')) {
+      const track = queueTrackForList(list);
+      if (track) rememberQueueList(list, track, false);
+    }
+  }
+  seedQueueLists();
+  function updateQueueRows(record: Mutation, target: Element) {
+    let changedOwner: Element | null = null;
+    let owner = queueLists.get(target);
+    if (!owner && target.matches('[role="list"]')) {
+      const track = queueTrackForList(target);
+      if (track?.parentElement) {
+        owner = track.parentElement;
+        queueLists.set(target, owner);
+        const added = new Set(Array.from(record.addedNodes));
+        for (const row of all(target, '[role="listitem"]')) {
+          if (row.parentElement !== target || added.has(row)) continue;
+          seenQueueRows.add(row);
+          if (queueRowVisible(row, target)) snapshotComposerItem(row);
+        }
+      }
+    }
+    if (owner) {
+      for (const row of Array.from(record.removedNodes)) {
+        if (row.nodeType === 1 && row.matches('[role="listitem"]') && !row.isConnected && owner.isConnected) {
+          changedOwner = owner;
+          exitComposerItem(row);
+        }
+      }
+      for (const row of Array.from(record.addedNodes)) {
+        if (row.nodeType !== 1 || !row.matches('[role="listitem"]') || row.parentElement !== target || seenQueueRows.has(row)) continue;
+        changedOwner = owner;
+        seenQueueRows.add(row);
+        if (!queueRowVisible(row, target)) continue;
+        snapshotComposerItem(row);
+        enterComposerItem(row);
+      }
+      for (const row of all(target, '[role="listitem"]').slice(0, 100)) {
+        if (row.parentElement === target && !active.has(row) && queueRowVisible(row, target)) snapshotComposerItem(row);
+      }
+    }
+    if (target.parentElement?.getAttribute('data-chat-rail-lane') !== 'true' ||
+        !target.isConnected || !target.querySelector('[data-testid="message-input-root"]')) return changedOwner;
+    for (const node of Array.from(record.removedNodes)) {
+      if (node.nodeType !== 1 || node.isConnected) continue;
+      for (const list of all(node, '[role="list"]')) {
+        if (queueLists.get(list) !== target) continue;
+        changedOwner = target;
+        for (const row of all(list, '[role="listitem"]')) {
+          if (row.parentElement === list) exitComposerItem(row);
+        }
+      }
+    }
+    for (const node of Array.from(record.addedNodes)) {
+      if (node.nodeType !== 1 || node.parentElement !== target) continue;
+      for (const list of all(node, '[role="list"]')) {
+        const track = queueTrackForList(list);
+        if (track === node && !queueLists.has(list)) {
+          changedOwner = target;
+          rememberQueueList(list, track, true);
+        }
+      }
+    }
+    return changedOwner;
+  }
   const observer = new MutationObserver(records => {
     if (disposed || suspended) return;
     let shellChanged = false;
     let refreshChatNow = false;
+    const changedComposers = new Set<Element>();
     for (const record of records) {
       const target = elementOf(record.target);
       const structural = record.type === 'childList';
       const textual = record.type === 'characterData';
       if (structural || textual) syncTitleRevealFromMutation(record, target);
       if (!target || target.closest('[data-native-polish-ghost],[data-native-polish-peek-trigger],[data-native-polish-reveal],[data-native-polish-shimmer-overlay]')) continue;
+      const switchBanner = target.closest(STAGED_SWITCH_BANNER);
+      if (switchBanner && (structural || textual)) snapshotComposerItem(switchBanner);
+      const list = target.closest('[role="list"]');
+      const queueRow = target.closest('[role="listitem"]');
+      if (list && queueRow && queueLists.has(list) && queueRow.parentElement === list &&
+          (structural || textual) && queueRowVisible(queueRow, list)) snapshotComposerItem(queueRow);
       // Discover an editor's scroll surface when CodeMirror mounts into its
       // host. Token, selection and caret updates remain excluded from scans.
       if (target.closest(EDITING)) {
@@ -4229,6 +4505,9 @@ function installWebMotion(): () => void {
         continue;
       }
       if (structural) {
+        if (updateStagedSwitchBanners(record, target)) changedComposers.add(target);
+        const queueOwner = updateQueueRows(record, target);
+        if (queueOwner) changedComposers.add(queueOwner);
         const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
         if (nodes.length && nodes.every(node => node.nodeType === 1 && (node.getAttribute('data-native-polish-ghost') !== null || node.getAttribute('data-native-polish-peek-trigger') !== null || node.getAttribute('data-native-polish-shimmer-overlay') !== null))) continue;
         if (updateShortcutBadges(record, target)) continue;
@@ -4274,6 +4553,7 @@ function installWebMotion(): () => void {
         scheduleAmbient();
       }
     }
+    for (const composer of changedComposers) moveComposerTrack(composer);
     // A host commit can run after our rAF callback in the same frame. Waiting
     // for another rAF would paint the fully open dock before its first frame.
     // Only visibility changes consume the capture here; other layout work
@@ -4427,7 +4707,17 @@ function installWebMotion(): () => void {
   };
   const onChatScroll: Listener = event => {
     const chat = elementOf(event.target);
-    if (!chat?.matches(CHAT)) return;
+    if (!chat?.matches(CHAT)) {
+      const list = chat?.querySelector('[role="list"]');
+      if (list && queueLists.has(list)) {
+        for (const row of all(list, '[role="listitem"]').slice(0, 100)) {
+          if (row.parentElement !== list) continue;
+          if (queueRowVisible(row, list)) snapshotComposerItem(row);
+          else composerItemSnapshots.delete(row);
+        }
+      }
+      return;
+    }
     // Core applies follow-output scrollTop after its content commit. Observe
     // that movement directly and invert it in the same task. Deferring this
     // to another animation frame briefly paints the snapped scroll position,
@@ -4502,6 +4792,7 @@ function installWebMotion(): () => void {
     // received in background appear immediately and never replay stale motion.
     window.cancelAnimationFrame(passiveFrame); dirty.clear();
     refreshAmbient(false);
+    seedQueueLists();
     passiveFrame = window.requestAnimationFrame(() => { passiveFrame = 0; dirty.clear(); refreshAmbient(false); });
   }
   const onVisibility: Listener = () => { if (document.hidden) pauseMotion(); else resumeMotion(); };
@@ -4523,6 +4814,34 @@ function installWebMotion(): () => void {
   };
   const onWindowFocus: Listener = () => { window.clearTimeout(blurTimer); blurTimer = 0; resumeMotion(); };
   const onClick: Listener = onCommit;
+  let composerTrackFrame = 0;
+  const rebaseComposerTracks: Listener = () => {
+    if (composerTrackFrame) return;
+    composerTrackFrame = window.requestAnimationFrame(() => {
+      composerTrackFrame = 0;
+      if (!disposed && !suspended) seedComposerTracks();
+    });
+  };
+  const onComposerInput: Listener = event => {
+    if (elementOf(event.target)?.closest('[data-testid="message-input-root"]')) rebaseComposerTracks(event);
+  };
+  const snapshotComposerItemsOnInput: Listener = event => {
+    if (event.key && (event.repeat || !['Enter', ' '].includes(event.key))) return;
+    seedComposerTracks();
+    for (const banner of all(document.body, STAGED_SWITCH_BANNER).slice(0, 12)) snapshotComposerItem(banner);
+    for (const list of all(document.body, '[data-chat-rail-lane="true"] [role="list"]')) {
+      if (!queueLists.has(list)) {
+        const track = queueTrackForList(list);
+        if (!track) continue;
+        rememberQueueList(list, track, false);
+      }
+      for (const row of all(list, '[role="listitem"]').slice(0, 100)) {
+        if (row.parentElement !== list) continue;
+        if (queueRowVisible(row, list)) snapshotComposerItem(row);
+        else composerItemSnapshots.delete(row);
+      }
+    }
+  };
   edgePeek = installEdgePeek({
     enabled: () => !disposed && getPreferences().enabled && getPreferences().edgePeek,
     motion: () => getPreferences().enabled && getPreferences().sidebars && !reduceMotion.matches,
@@ -4545,21 +4864,25 @@ function installWebMotion(): () => void {
     },
   });
   document.addEventListener('pointerdown', begin, true);
+  document.addEventListener('pointerdown', snapshotComposerItemsOnInput, true);
   document.addEventListener('pointerup', onCommit, true);
   document.addEventListener('pointermove', onPointerMove, true);
   document.addEventListener('click', onClick, true);
   // Observe modifier keys on window; newer host handlers consume B/E before
   // later window listeners. The observer flushes the armed panel capture.
   window.addEventListener('keydown', begin, true);
+  window.addEventListener('keydown', snapshotComposerItemsOnInput, true);
   window.addEventListener('keyup', unprime, true);
   document.addEventListener('wheel', onScroll, true);
   document.addEventListener('scroll', onChatScroll, true);
   document.addEventListener('compositionstart', onCompositionStart, true);
   document.addEventListener('compositionend', onCompositionEnd, true);
+  document.addEventListener('input', onComposerInput, true);
   document.addEventListener('visibilitychange', onVisibility);
   document.addEventListener('animationstart', onAnimationStart, true);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('resize', rebaseComposerTracks);
   reduceMotion.addEventListener('change', onReduce);
   return () => {
     disposed = true;
@@ -4574,20 +4897,25 @@ function installWebMotion(): () => void {
     clearLegacyPrecondense();
     observer.disconnect(); unsubscribe();
     document.removeEventListener('pointerdown', begin, true);
+    document.removeEventListener('pointerdown', snapshotComposerItemsOnInput, true);
     document.removeEventListener('pointerup', onCommit, true);
     document.removeEventListener('pointermove', onPointerMove, true);
     document.removeEventListener('click', onClick, true);
     window.removeEventListener('keydown', begin, true);
+    window.removeEventListener('keydown', snapshotComposerItemsOnInput, true);
     window.removeEventListener('keyup', unprime, true);
     document.removeEventListener('wheel', onScroll, true);
     document.removeEventListener('scroll', onChatScroll, true);
     document.removeEventListener('compositionstart', onCompositionStart, true);
     document.removeEventListener('compositionend', onCompositionEnd, true);
+    document.removeEventListener('input', onComposerInput, true);
     document.removeEventListener('visibilitychange', onVisibility);
     document.removeEventListener('animationstart', onAnimationStart, true);
     window.clearTimeout(blurTimer);
     window.removeEventListener('blur', onWindowBlur);
     window.removeEventListener('focus', onWindowFocus);
+    window.removeEventListener('resize', rebaseComposerTracks);
+    window.cancelAnimationFrame(composerTrackFrame);
     reduceMotion.removeEventListener('change', onReduce);
     window.clearTimeout(deadline); window.cancelAnimationFrame(frame); window.cancelAnimationFrame(passiveFrame);
     window.cancelAnimationFrame(panelBaselineFrame); panelBaselineFrame = 0; panelBaseline.clear();
