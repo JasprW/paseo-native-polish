@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.4 · 2026-12-15
+
+- Ease the pending provider switch banner and queued message cards upward into place, then slide them down and fade them when dismissed or sent. Move the diff and other composer pills smoothly to make room.
+- Ease in the switch notice and the new chat bubble when sending a prompt switches the model and provider. The switch notice’s details slide open and closed.
+
 ## 0.5.3 · 2026-12-15
 
 - Keep streaming text fades and other motion playing while Paseo is visible so you can follow replies while working in another window.
