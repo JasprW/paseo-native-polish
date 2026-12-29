@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.4 · 2026-12-29
+
+- Restore the left sidebar edge preview on Paseo 0.21 and later, where it opened behind the workspace.
+- Keep the left edge preview working on Paseo 0.23 when the sidebar button moves from the header into the sidebar, as in full screen and on the web. Hovering no longer leaves the sidebar docked open.
+
 ## 0.5.3 · 2026-12-15
 
 - Keep streaming text fades and other motion playing while Paseo is visible so you can follow replies while working in another window.

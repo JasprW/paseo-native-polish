@@ -69,7 +69,7 @@ export function installEdgePeek(options: {
   let pointer: { x: number; y: number; buttons: number } | null = null;
   let candidate: Side | null = null;
   let enterTimer = 0, leaveTimer = 0, phaseTimer = 0, restoreTimer = 0, blurTimer = 0;
-  let restoreFrame = 0, settleFrame = 0;
+  let restoreFrame = 0, settleFrame = 0, showFrame = 0;
   let settling = false;
   let conceal: (() => void) | null = null;
   let titlebarSlot: Element | null = null;
@@ -86,6 +86,9 @@ export function installEdgePeek(options: {
     `body[${MARKER}="${side}"]${phase ? `[${PHASE}="${phase}"]` : ''} ${side === 'left' ? leftOwner : rightOwner}`;
   const left = ownerSelector('left'), right = ownerSelector('right');
   const owners = `${left}, ${right}`;
+  // Paseo 0.21 puts the left dock inside a stacking context below the
+  // workspace. The dock's own z-index cannot raise it above that sibling.
+  const leadingSlot = `body[${MARKER}="left"] [data-testid="leading-region-slot"]:has([${OWNER}="left"] ${LEFT_HANDLE})`;
   css.textContent = `
     [${TRIGGER}] {
       position: fixed; top: 44px; bottom: 8px; width: var(--native-polish-peek-edge, 7px);
@@ -101,6 +104,7 @@ export function installEdgePeek(options: {
       box-shadow: 0 0 16px rgb(0 0 0 / 0.14);
     }
     ${left} { left: 0 !important; right: auto !important; }
+    ${leadingSlot} { z-index: 80 !important; }
     ${right} { right: 0 !important; left: auto !important; }
     body[${MARKER}="right"] [${TITLEBAR_SLOT}] { z-index: 81 !important; }
     body[${MARKER}="right"] ${RIGHT_HANDLE} { display: none !important; }
@@ -261,6 +265,15 @@ export function installEdgePeek(options: {
     } else finishOpen();
     return true;
   }
+  // The dock can gain its size without another observed mutation. Retry each
+  // frame until it is measurable; phaseTimer ends the preparing phase.
+  function awaitOpenLayout() {
+    if (showFrame || document.body.getAttribute(PHASE) !== 'preparing') return;
+    showFrame = window.requestAnimationFrame(() => {
+      showFrame = 0;
+      if (current && !current.closing && !showPreview()) awaitOpenLayout();
+    });
+  }
   function finishOpen() {
     phaseTimer = 0;
     document.body.setAttribute(PHASE, 'open');
@@ -275,6 +288,7 @@ export function installEdgePeek(options: {
     window.clearTimeout(leaveTimer); leaveTimer = 0;
     window.cancelAnimationFrame(restoreFrame); restoreFrame = 0;
     window.cancelAnimationFrame(settleFrame); settleFrame = 0;
+    window.cancelAnimationFrame(showFrame); showFrame = 0;
     current?.root?.removeEventListener('pointerleave', onPanelLeave);
     current?.root?.removeAttribute(OWNER);
     current = null;
@@ -469,7 +483,11 @@ export function installEdgePeek(options: {
       return;
     }
     if (!current.toggle.isConnected) {
-      const nextToggle = toggleFor(current.side);
+      // Paseo 0.23 moves the menu button into the sidebar as it opens, and
+      // that commit can land before the dock has a size. Follow the button
+      // by ownership here; a visibility check would abandon an open sidebar.
+      const nextToggle = toggleFor(current.side) ??
+        (document.body.getAttribute(PHASE) === 'preparing' ? current.root?.querySelector(LEFT_TOGGLE) : null);
       if (!nextToggle) { cleanup(); return; }
       current.toggle = nextToggle;
     }
@@ -478,7 +496,7 @@ export function installEdgePeek(options: {
       return;
     }
     current.activated = true;
-    if (!showPreview()) pinHeader();
+    if (!showPreview()) { pinHeader(); awaitOpenLayout(); }
     // Streaming chat/list updates do not require layout reads or a menu scan.
     if (records.some(record => record.target === document.body || record.target.closest(FLOATING) ||
         Array.from(record.removedNodes).some(node => node.nodeType === 1 && (node.matches(FLOATING) || node.querySelector(FLOATING))))) considerLeave();
